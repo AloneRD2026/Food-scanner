@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Food Scanner</title>
+<link rel="stylesheet" href="style.css">
+</head><body>
+<header>
+  <div class="brand"><span class="logo">▮▯▮▮</span> Food Scanner</div>
+  <div style="display:flex;gap:8px;align-items:center"><div class="ver" id="ver">v1.0.0</div><button id="btnSet" class="gear">⚙</button></div>
+</header>
+
+<main>
+  <!-- CAMERA VIEW (barcode + expiry) -->
+  <section id="vCam" class="view">
+    <div class="camwrap">
+      <video id="video" playsinline muted autoplay></video>
+      <div class="frame" id="frame"><i></i><i></i><i></i><i></i><div class="laser" id="laser"></div></div>
+      <div class="camtop">
+        <button id="btnTorch" class="round" style="display:none">🔦</button>
+      </div>
+      <div class="camhint" id="camHint">Point the camera at the product barcode</div>
+    </div>
+    <div class="panel" id="barcodePanel">
+      <div class="row">
+        <input id="manual" inputmode="numeric" placeholder="Or type barcode number" maxlength="16">
+        <button id="btnGo" class="btn">Search</button>
+      </div>
+      <button id="btnExpOnly" class="link">Scan an expiry date only (no barcode)</button>
+    </div>
+    <div class="panel" id="expPanel" style="display:none">
+      <div id="ocrState" class="muted">Starting text reader…</div>
+      <div id="ocrFound" class="found" style="display:none"></div>
+      <div class="row">
+        <input id="manualDate" type="date">
+        <button id="btnUseManual" class="btn">Use date</button>
+      </div>
+      <div class="row">
+        <button id="btnUseFound" class="btn" style="display:none">Use this date</button>
+        <button id="btnCancelExp" class="btn ghost">Cancel</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- RESULT VIEW -->
+  <section id="vRes" class="view scroll" style="display:none"></section>
+
+  <!-- SETTINGS VIEW -->
+  <section id="vSet" class="view scroll" style="display:none"></section>
+
+  <!-- HISTORY VIEW -->
+  <section id="vHist" class="view scroll" style="display:none"></section>
+</main>
+
+<nav>
+  <button id="navScan" class="on">Scan</button>
+  <button id="navHist">History</button>
+</nav>
+<div id="toast"></div>
+
+<script src="lib/zxing.min.js"></script>
+<script src="lib/tess/tesseract.min.js"></script>
+<script src="logic.js"></script>
+<script src="flags.js"></script>
+<script src="app.js"></script>
+</body></html>

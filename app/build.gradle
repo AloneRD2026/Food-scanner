@@ -1,0 +1,27 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.richard.foodscanner'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.richard.foodscanner'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0.0'
+    }
+    signingConfigs {
+        release {
+            storeFile file('release.keystore')
+            storePassword 'foodscanner'
+            keyAlias 'foodscanner'
+            keyPassword 'foodscanner'
+        }
+    }
+    buildTypes {
+        release { signingConfig signingConfigs.release; minifyEnabled false }
+        debug { signingConfig signingConfigs.release }
+    }
+    androidResources { noCompress 'gz', 'js' }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+dependencies { implementation 'androidx.webkit:webkit:1.11.0' }
