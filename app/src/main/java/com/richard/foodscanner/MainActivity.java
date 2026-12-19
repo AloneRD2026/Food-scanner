@@ -75,7 +75,26 @@ public class MainActivity extends Activity {
             @android.webkit.JavascriptInterface
             public String version() {
                 try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
-                catch (Exception e) { return "1.1.0"; }
+                catch (Exception e) { return "1.2.0"; }
+            }
+            @android.webkit.JavascriptInterface
+            public boolean isSystemDark() {
+                return (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            }
+            @android.webkit.JavascriptInterface
+            public void setTheme(final boolean dark) {
+                runOnUiThread(new Runnable() { public void run() {
+                    int bg = Color.parseColor(dark ? "#0f2a1b" : "#ffffff");
+                    getWindow().setStatusBarColor(bg);
+                    getWindow().setNavigationBarColor(bg);
+                    web.setBackgroundColor(Color.parseColor(dark ? "#0b1a12" : "#f1f7f3"));
+                    int f = 0;
+                    if (!dark) {
+                        f = android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                        if (android.os.Build.VERSION.SDK_INT >= 26) f |= android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    }
+                    getWindow().getDecorView().setSystemUiVisibility(f);
+                }});
             }
             @android.webkit.JavascriptInterface
             public String saveFile(String name, String mime, String b64) {
@@ -116,6 +135,12 @@ public class MainActivity extends Activity {
             geoCb.invoke(geoOrigin, ok, false);
             geoCb = null;
         }
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration c) {
+        super.onConfigurationChanged(c);
+        if (web != null) web.evaluateJavascript("window.onSystemTheme&&window.onSystemTheme()", null);
     }
 
     @Override

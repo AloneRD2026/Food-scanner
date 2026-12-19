@@ -1,15 +1,29 @@
 (function () {
   'use strict';
   var L = window.Logic;
-  var VERSION = '1.1.0';
+  var VERSION = '1.2.0';
   try { if (window.Android && Android.version) VERSION = Android.version(); } catch (e) {}
   document.getElementById('ver').textContent = 'v' + VERSION;
 
   function $(s) { return document.querySelector(s); }
+  function sysDark() {
+    try { if (window.Android && Android.isSystemDark) return !!Android.isSystemDark(); } catch (e) {}
+    return !!(window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+  function applyTheme() {
+    var t = (store('fs_settings') || {}).theme || 'system', dark = t === 'dark' || (t === 'system' && sysDark());
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    try { if (window.Android && Android.setTheme) Android.setTheme(dark); } catch (e) {}
+  }
+  window.onSystemTheme = applyTheme;
+  try { if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () { if (!(window.Android && Android.isSystemDark)) applyTheme(); }); } catch (e) {}
+  applyTheme();
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   function toast(t) { var e = $('#toast'); e.textContent = t; e.style.display = 'block'; clearTimeout(toast.t); toast.t = setTimeout(function () { e.style.display = 'none'; }, 2600); }
   function store(k, v) { try { if (v === undefined) return JSON.parse(localStorage.getItem(k) || 'null'); localStorage.setItem(k, JSON.stringify(v)); } catch (e) { return null; } }
 
+  var MODELS = [['gemini-flash-latest', 'Flash: fast, recommended'], ['gemini-flash-lite-latest', 'Flash-Lite: fastest, lightest'], ['gemini-pro-latest', 'Pro: smartest, slower']];
+  function gModel() { return String(settings().model || 'gemini-flash-latest').replace(/^models\//, ''); }
   function settings() { var s = store('fs_settings') || {}; if (s.halal === undefined) s.halal = true; return s; }
   var view = 'scan', mode = 'barcode', stream = null, loopTimer = null;
   var video = $('#video'), work = document.createElement('canvas'), wctx = work.getContext('2d', { willReadFrequently: true });
@@ -237,12 +251,12 @@
     btn.disabled = true; btn.textContent = 'Thinking…'; out.className = 'ai muted'; out.textContent = 'Analysing ingredients…';
     try {
       var body = { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3, maxOutputTokens: 1400 } };
-      var hdr = { 'Content-Type': 'application/json', 'x-goog-api-key': s.key }, url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent';
+      var hdr = { 'Content-Type': 'application/json', 'x-goog-api-key': s.key }, url = 'https://generativelanguage.googleapis.com/v1beta/models/' + gModel() + ':generateContent';
       body.tools = [{ google_search: {} }];
       var r = await fetch(url, { method: 'POST', headers: hdr, body: JSON.stringify(body) });
       if (!r.ok && r.status === 400) { delete body.tools; r = await fetch(url, { method: 'POST', headers: hdr, body: JSON.stringify(body) }); }
       var j = await r.json();
-      if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'Your Gemini key was not accepted. Check it in Settings.' : r.status === 429 ? 'Gemini free limit reached. Try again in a minute.' : ((j.error && j.error.message) || 'AI error ' + r.status));
+      if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'Your Gemini key was not accepted. Check it in Settings.' : r.status === 404 ? 'That Gemini model is not available for your key. Pick another in Settings.' : r.status === 429 ? 'Gemini free limit reached. Try again in a minute.' : ((j.error && j.error.message) || 'AI error ' + r.status));
       var txt = ((j.candidates || [{}])[0].content || { parts: [] }).parts.map(function (x) { return x.text || ''; }).join('').trim();
       if (!txt) throw new Error('The AI returned no answer. Try again.');
       var all = store('fs_ai') || {}; all[cur.code] = txt; store('fs_ai', all);
@@ -250,16 +264,38 @@
     } catch (e) { out.className = 'ai'; out.innerHTML = '⚠ ' + esc(e.message || 'No connection'); btn.textContent = '✨ Explain with AI'; }
     btn.disabled = false;
   }
+  function modelOptions(cur) {
+    var seen = {}, o = '';
+    MODELS.forEach(function (m) { seen[m[0]] = 1; o += '<option value="' + m[0] + '"' + ((cur || 'gemini-flash-latest') === m[0] ? ' selected' : '') + '>' + esc(m[0] + ' (' + m[1] + ')') + '</option>'; });
+    (store('fs_models') || []).forEach(function (n) { if (seen[n]) return; seen[n] = 1; o += '<option value="' + esc(n) + '"' + (cur === n ? ' selected' : '') + '>' + esc(n) + '</option>'; });
+    return o;
+  }
+  function isListed(m) { if (!m) return true; if (MODELS.some(function (x) { return x[0] === m; })) return true; return (store('fs_models') || []).indexOf(m) >= 0; }
   function showSettings() {
     stopCam(); show('settings'); var s = settings();
-    $('#vSet').innerHTML = '<div class="card"><h3>Ingredient check profile</h3>' +
+    $('#vSet').innerHTML = '<div class="card"><h3>Appearance</h3><div class="row">' + [['dark', 'Dark'], ['light', 'Light'], ['system', 'System']].map(function (t) { return '<button class="btn ' + ((s.theme || 'system') === t[0] ? '' : 'ghost') + '" data-th="' + t[0] + '" style="flex:1">' + t[1] + '</button>'; }).join('') + '</div><div class="note">System follows your phone\'s dark or light setting.</div></div>' +
+      '<div class="card"><h3>Ingredient check profile</h3>' +
       '<label class="sw"><span>Flag halal concerns<br><span class="muted">pork, gelatine, alcohol, carmine…</span></span><input type="checkbox" id="sHalal"' + (s.halal ? ' checked' : '') + '></label>' +
       '<label class="sw"><span>Flag non-vegan ingredients</span><input type="checkbox" id="sVegan"' + (s.vegan ? ' checked' : '') + '></label>' +
       '<div style="margin-top:10px" class="muted">My allergens (comma separated)</div><textarea id="sAll" rows="2" placeholder="e.g. peanut, sesame, milk">' + esc(s.allergens || '') + '</textarea></div>' +
       '<div class="card"><h3>My prices</h3><div class="muted">Default currency when adding a price</div><input id="sCur" value="' + esc(s.currency || 'AED') + '" style="width:100%;margin-top:6px"></div>' +
+      '<div class="card"><h3>AI model (Gemini)</h3><select id="sModel" style="width:100%;padding:11px;border-radius:10px;background:var(--bg);color:var(--txt);border:1px solid var(--line2)">' + modelOptions(s.model) + '</select><div class="row"><input id="sModelC" placeholder="or type any model name" value="' + esc(isListed(s.model) ? '' : (s.model || '')) + '"><button class="btn ghost" id="sModelR">Refresh list</button></div><div class="note" id="sModelN">Flash is best for everyday use. Pro is smarter but slower and may have tighter free limits. "Refresh list" loads the models your key can use.</div></div>' +
       '<div class="card"><h3>AI explanation (Gemini)</h3><div class="muted">Paste your free Gemini API key from aistudio.google.com/apikey. It stays on this phone and is only sent to Google when you tap Explain.</div><input id="sKey" type="password" placeholder="Gemini API key" value="' + esc(s.key || '') + '" style="width:100%;margin-top:8px"></div>' +
       '<div class="row"><button class="btn full" id="sSave">Save</button></div><div class="note" style="text-align:center">Food Scanner v' + esc(VERSION) + '</div>';
-    $('#sSave').onclick = function () { store('fs_settings', { halal: $('#sHalal').checked, vegan: $('#sVegan').checked, allergens: $('#sAll').value.trim(), currency: ($('#sCur').value.trim() || 'AED').toUpperCase(), key: $('#sKey').value.trim() }); toast('Saved'); goScan(); };
+    $('#sModelR').onclick = async function () {
+      var key = $('#sKey').value.trim() || s.key, n = $('#sModelN'); if (!key) { n.textContent = 'Paste your Gemini key first, then refresh.'; return; }
+      n.textContent = 'Loading models…';
+      try {
+        var r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': key } }), j = await r.json();
+        if (!r.ok) throw new Error('Key not accepted');
+        var names = (j.models || []).filter(function (m) { return (m.supportedGenerationMethods || []).indexOf('generateContent') >= 0 && /^models\/gemini/.test(m.name); }).map(function (m) { return m.name.replace(/^models\//, ''); });
+        store('fs_models', names); $('#sModel').innerHTML = modelOptions($('#sModelC').value.trim() || $('#sModel').value); n.textContent = names.length + ' models available for your key.';
+      } catch (e) { n.textContent = 'Could not load the list: ' + (e.message || 'no connection'); }
+    };
+    Array.prototype.forEach.call(document.querySelectorAll('[data-th]'), function (b) {
+      b.onclick = function () { var st = settings(); st.theme = b.getAttribute('data-th'); store('fs_settings', st); applyTheme(); Array.prototype.forEach.call(document.querySelectorAll('[data-th]'), function (x) { x.className = 'btn' + (x === b ? '' : ' ghost'); }); };
+    });
+    $('#sSave').onclick = function () { store('fs_settings', Object.assign({}, settings(), { halal: $('#sHalal').checked, vegan: $('#sVegan').checked, allergens: $('#sAll').value.trim(), currency: ($('#sCur').value.trim() || 'AED').toUpperCase(), model: ($('#sModelC').value.trim() || $('#sModel').value || 'gemini-flash-latest'), key: $('#sKey').value.trim() })); toast('Saved'); goScan(); };
   }
   $('#btnSet').onclick = showSettings;
   /* ---------- prices ---------- */
@@ -289,15 +325,36 @@
     return true;
   }
   function activePromoOf(code) {
-    var m = null; ((store('fs_prices') || {})[code] || []).forEach(function (x) { if (x.promo && promoActive(x.promo)) m = x; });
+    var m = null;
+    ((store('fs_pricehist') || {})[code] || []).forEach(function (x) { if (x.promo && promoActive(x.promo)) m = m || x; });
+    ((store('fs_prices') || {})[code] || []).forEach(function (x) { if (x.promo && promoActive(x.promo)) m = x; });
     return m;
+  }
+  function histSave(code, items) {
+    if (!items || !items.length) return;
+    try {
+      var all = store('fs_pricehist') || {}, list = all[code] || [], seen = {};
+      list.forEach(function (x) { seen[x.store + '|' + x.date + '|' + x.price + '|' + x.cur] = 1; });
+      items.forEach(function (x) { var k = x.store + '|' + x.date + '|' + x.price + '|' + x.cur; if (seen[k]) return; seen[k] = 1; list.push({ store: x.store, branch: x.branch || '', price: x.price, cur: x.cur, date: x.date, lat: x.lat == null ? null : x.lat, lon: x.lon == null ? null : x.lon, promo: x.promo || null, fetched: Date.now() }); });
+      list.sort(function (a, b) { return a.date < b.date ? 1 : -1; }); all[code] = list.slice(0, 60); store('fs_pricehist', all);
+    } catch (e) {}
+  }
+  function priceBest(code) {
+    var cutoff = Date.now() - 90 * 864e5, cu = settings().currency || 'AED', best = null, list = [];
+    ((store('fs_prices') || {})[code] || []).forEach(function (x) { list.push({ price: x.price, cur: x.cur, t: x.ts, store: x.store, promo: x.promo }); });
+    ((store('fs_pricehist') || {})[code] || []).forEach(function (x) { list.push({ price: x.price, cur: x.cur, t: Date.parse(x.date) || 0, store: x.store, promo: x.promo }); });
+    list.forEach(function (x) { if (x.t < cutoff || x.cur !== cu || (x.promo && !promoActive(x.promo))) return; if (!best || x.price < best.price) best = x; });
+    return best;
+  }
+  async function bgPrices(codes) {
+    for (var i = 0; i < codes.length; i++) { var r = await fetchOnline(codes[i]); histSave(codes[i], r.items); }
   }
   function priceShell() { return '<div class="card" id="priceCard"><h3>Prices & stores</h3><div class="spin" style="padding:14px">Finding prices near you…</div></div>'; }
   function myPrices() { return (store('fs_prices') || {})[cur.code] || []; }
 
-  async function fetchOnline() {
+  async function fetchOnline(code) {
     try {
-      var r = await fetch('https://prices.openfoodfacts.org/api/v1/prices?product_code=' + encodeURIComponent(cur.code) + '&order_by=-date&size=60');
+      var r = await fetch('https://prices.openfoodfacts.org/api/v1/prices?product_code=' + encodeURIComponent(code) + '&order_by=-date&size=60');
       if (!r.ok) return { err: true, items: [] };
       var j = await r.json(), arr = j.items || j.results || [], out = [], seen = {};
       arr.forEach(function (x) {
@@ -313,7 +370,7 @@
 
   async function loadPrices() {
     var box = $('#priceCard'); if (!box || !cur) return;
-    var p = await getPos(false), on = await fetchOnline();
+    var p = await getPos(false), on = await fetchOnline(cur.code); histSave(cur.code, on.items);
     var mine = myPrices().map(function (x) { return { store: x.store, branch: x.branch, price: x.price, cur: x.cur, date: x.ts, lat: x.lat, lon: x.lon, src: 'mine', id: x.ts, promo: x.promo || null }; });
     var all = on.items.concat(mine);
     all.forEach(function (x) { x.d = (p && x.lat != null && x.lon != null) ? km(p.lat, p.lon, +x.lat, +x.lon) : null; });
@@ -324,11 +381,11 @@
     function promoLine(x) {
       if (!x.promo) return '';
       var on = promoActive(x.promo);
-      return '<span style="color:' + (on ? '#ffd166' : '#8fb59f') + '">🏷 ' + esc(x.promo.mech || 'Promotion') + (x.promo.regular ? ' · was ' + esc(x.cur) + ' ' + x.promo.regular : '') + (x.promo.until ? ' · ' + (on ? 'until ' : 'ended ') + esc(fmtDate(x.promo.until)) : (on ? '' : ' · ended?')) + '</span>';
+      return '<span style="color:' + (on ? 'var(--promo)' : 'var(--mute2)') + '">🏷 ' + esc(x.promo.mech || 'Promotion') + (x.promo.regular ? ' · was ' + esc(x.cur) + ' ' + x.promo.regular : '') + (x.promo.until ? ' · ' + (on ? 'until ' : 'ended ') + esc(fmtDate(x.promo.until)) : (on ? '' : ' · ended?')) + '</span>';
     }
     function row(x) {
       var ag = ageOf(x.date);
-      return '<div class="prow' + (x.price === lo[x.cur] && all.length > 1 ? ' low' : '') + '"><div class="l"><b>' + esc(x.store) + (x.src === 'mine' ? ' <span style="display:inline;color:#7CFC9A">· mine</span>' : '') + '</b><span>' + esc(x.branch || (x.country || '')) + (x.d != null ? ' · ' + (x.d < 1 ? Math.round(x.d * 1000) + ' m' : x.d.toFixed(1) + ' km') : '') + '</span>' + promoLine(x) + '</div><div class="r"><b>' + esc(x.cur) + ' ' + (Math.round(x.price * 100) / 100) + '</b><span class="' + (ag.old ? 'old' : '') + '">' + esc(ag.txt) + (ag.old ? ' (old)' : '') + (x.src === 'mine' ? '<button class="x" data-del="' + x.id + '">✕</button>' : '') + '</span></div></div>';
+      return '<div class="prow' + (x.price === lo[x.cur] && all.length > 1 ? ' low' : '') + '"><div class="l"><b>' + esc(x.store) + (x.src === 'mine' ? ' <span style="display:inline;color:var(--acc)">· mine</span>' : '') + '</b><span>' + esc(x.branch || (x.country || '')) + (x.d != null ? ' · ' + (x.d < 1 ? Math.round(x.d * 1000) + ' m' : x.d.toFixed(1) + ' km') : '') + '</span>' + promoLine(x) + '</div><div class="r"><b>' + esc(x.cur) + ' ' + (Math.round(x.price * 100) / 100) + '</b><span class="' + (ag.old ? 'old' : '') + '">' + esc(ag.txt) + (ag.old ? ' (old)' : '') + (x.src === 'mine' ? '<button class="x" data-del="' + x.id + '">✕</button>' : '') + '</span></div></div>';
     }
     var h = '<h3>Prices & stores</h3>';
     if (!p) h += '<div class="note" style="margin:0 0 6px">Location is off, so prices are not sorted by distance. Allow location to see what is near you.</div>';
@@ -407,11 +464,11 @@
   async function geminiSearch(prompt) {
     var s = settings(); if (!s.key) throw new Error('Add your free Gemini API key in Settings (⚙ top right) first.');
     var body = { contents: [{ parts: [{ text: prompt }] }], tools: [{ google_search: {} }], generationConfig: { temperature: 0.2, maxOutputTokens: 1800 } }, live = true;
-    var hdr = { 'Content-Type': 'application/json', 'x-goog-api-key': s.key }, url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent';
+    var hdr = { 'Content-Type': 'application/json', 'x-goog-api-key': s.key }, url = 'https://generativelanguage.googleapis.com/v1beta/models/' + gModel() + ':generateContent';
     var r = await fetch(url, { method: 'POST', headers: hdr, body: JSON.stringify(body) });
     if (!r.ok && r.status === 400) { delete body.tools; live = false; r = await fetch(url, { method: 'POST', headers: hdr, body: JSON.stringify(body) }); }
     var j = await r.json();
-    if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'Your Gemini key was not accepted. Check it in Settings.' : r.status === 429 ? 'Gemini free limit reached. Try again in a minute.' : ((j.error && j.error.message) || 'AI error ' + r.status));
+    if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'Your Gemini key was not accepted. Check it in Settings.' : r.status === 404 ? 'That Gemini model is not available for your key. Pick another in Settings.' : r.status === 429 ? 'Gemini free limit reached. Try again in a minute.' : ((j.error && j.error.message) || 'AI error ' + r.status));
     var cand = (j.candidates || [{}])[0], t = ((cand.content || { parts: [] }).parts || []).map(function (x) { return x.text || ''; }).join('').trim();
     if (!t) throw new Error('The AI returned no answer. Try again.');
     var src = ((cand.groundingMetadata || {}).groundingChunks || []).map(function (c) { return c.web; }).filter(Boolean).map(function (w) { return { title: w.title, uri: w.uri }; });
@@ -446,12 +503,12 @@
     var n = p.nutriments || {}, f = window.Flags.analyse(p, settings()), tags = p.categories_tags || [];
     return { code: p.code, name: p.product_name_en || p.product_name || 'Unnamed', brand: String(p.brands || '').split(',')[0].trim(), qty: p.quantity || '', size: num(p.product_quantity), unit: p.product_quantity_unit || '', cat: tags.length ? clean(tags[tags.length - 1]) : '', ns: String(p.nutriscore_grade || '').toUpperCase().replace(/[^A-E]/g, ''), nova: p.nova_group || null, org: L.isOrganic(p.labels_tags, p.labels), sugar: num(n.sugars_100g), salt: num(n.salt_100g), sat: num(n['saturated-fat_100g']), kcal: num(n['energy-kcal_100g']), red: f.counts.red, amber: f.counts.amber, img: p.image_front_small_url || p.image_front_url || '' };
   }
-  function dbSave(p, via) {
+  function dbSave(p, via, simTo) {
     if (!p || !p.code) return;
     try {
       var db = dbLoad(), r = recOf(p), now = new Date().toISOString(), old = db[r.code];
       r.savedAt = old ? old.savedAt : now; r.updatedAt = now; r.scans = (old ? old.scans || 0 : 0) + (via === 'scan' ? 1 : 0);
-      r.via = (old && old.via === 'scan') ? 'scan' : via; db[r.code] = r;
+      r.via = (old && old.via === 'scan') ? 'scan' : via; if (simTo || (old && old.simTo)) r.simTo = simTo || old.simTo; db[r.code] = r;
       var keys = Object.keys(db);
       if (keys.length > 1500) { keys.filter(function (k) { return db[k].via !== 'scan'; }).sort(function (x, y) { return db[x].updatedAt < db[y].updatedAt ? -1 : 1; }).slice(0, keys.length - 1500).forEach(function (k) { delete db[k]; }); }
       store('fs_db', db);
@@ -462,9 +519,9 @@
   async function gemini(prompt) {
     var s = settings(); if (!s.key) throw new Error('Add your free Gemini API key in Settings (⚙ top right) first.');
     var body = { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3, maxOutputTokens: 1400 } };
-    var hdr = { 'Content-Type': 'application/json', 'x-goog-api-key': s.key }, url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent';
+    var hdr = { 'Content-Type': 'application/json', 'x-goog-api-key': s.key }, url = 'https://generativelanguage.googleapis.com/v1beta/models/' + gModel() + ':generateContent';
     var r = await fetch(url, { method: 'POST', headers: hdr, body: JSON.stringify(body) }), j = await r.json();
-    if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'Your Gemini key was not accepted. Check it in Settings.' : r.status === 429 ? 'Gemini free limit reached. Try again in a minute.' : ((j.error && j.error.message) || 'AI error ' + r.status));
+    if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'Your Gemini key was not accepted. Check it in Settings.' : r.status === 404 ? 'That Gemini model is not available for your key. Pick another in Settings.' : r.status === 429 ? 'Gemini free limit reached. Try again in a minute.' : ((j.error && j.error.message) || 'AI error ' + r.status));
     var t = ((j.candidates || [{}])[0].content || { parts: [] }).parts.map(function (x) { return x.text || ''; }).join('').trim();
     if (!t) throw new Error('The AI returned no answer. Try again.');
     return t;
@@ -506,7 +563,7 @@
     var res = await fetchSimilar(cur.p);
     if (!$('#simCard')) return;
     var me = recOf(Object.assign({ code: cur.code }, cur.p));
-    simList = res.items.map(function (x) { dbSave(x, 'similar'); var r = recOf(x); r.better = (RANK[r.ns] || 3) < (RANK[me.ns] || 3) || ((RANK[r.ns] || 3) === (RANK[me.ns] || 3) && r.red < me.red); return r; });
+    simList = res.items.map(function (x) { dbSave(x, 'similar', cur.code); var r = recOf(x); r.better = (RANK[r.ns] || 3) < (RANK[me.ns] || 3) || ((RANK[r.ns] || 3) === (RANK[me.ns] || 3) && r.red < me.red); return r; });
     simList.sort(function (a, b) { return (RANK[a.ns] || 3) - (RANK[b.ns] || 3) || a.red - b.red || (a.sugar == null ? 99 : a.sugar) - (b.sugar == null ? 99 : b.sugar); });
     var h = '<h3>Same product, other brands</h3>';
     if (res.noCat) h += '<div class="muted">This product has no category in the database, so similar products cannot be found.</div>';
@@ -515,17 +572,20 @@
     else {
       h += '<div class="note" style="margin:0 0 6px">' + esc(res.cat) + (res.sizeKnown ? ' · similar pack size (±20%)' : ' · pack size unknown') + ' · saved to your database ' + esc(fmtDate(new Date().toISOString())) + '</div>';
       simList.forEach(function (r, i) {
-        var lo = minMine(r.code);
+        var lo = priceBest(r.code);
         h += '<div class="hrow" data-sim="' + i + '">' + (r.img ? '<img src="' + esc(r.img) + '" alt="">' : '<img alt="">') + '<div class="m"><b>' + esc(r.name) + '</b><span class="muted">' + esc(r.brand) + (r.qty ? ' · ' + esc(r.qty) : '') + '</span><div>' +
-          (r.ns ? '<span class="score s' + r.ns + '" style="width:24px;height:24px;font-size:13px;margin-right:4px">' + r.ns + '</span>' : '') + (r.better ? '<span class="badge good">Better</span>' : '') + (r.org ? '<span class="badge good">Organic</span>' : '') + (r.red ? '<span class="badge bad">' + r.red + ' red</span>' : '') + (r.sugar != null ? '<span class="chip">sugar ' + r.sugar + ' g</span>' : '') + (lo ? '<span class="chip">' + esc(lo.cur) + ' ' + lo.price + '</span>' : '') + (activePromoOf(r.code) ? '<span class="badge warn">🏷 Promo</span>' : '') + '</div></div></div>';
+          (r.ns ? '<span class="score s' + r.ns + '" style="width:24px;height:24px;font-size:13px;margin-right:4px">' + r.ns + '</span>' : '') + (r.better ? '<span class="badge good">Better</span>' : '') + (r.org ? '<span class="badge good">Organic</span>' : '') + (r.red ? '<span class="badge bad">' + r.red + ' red</span>' : '') + (r.sugar != null ? '<span class="chip">sugar ' + r.sugar + ' g</span>' : '') + '<span class="chip" data-pc="' + esc(r.code) + '"' + (lo ? '' : ' style="display:none"') + '>' + (lo ? esc(lo.cur + ' ' + lo.price) : '') + '</span>' + (activePromoOf(r.code) ? '<span class="badge warn">🏷 Promo</span>' : '') + '</div></div></div>';
       });
       h += '<div class="row"><button class="btn full" id="bSimAI">✨ AI insight: compare brands</button></div><div class="ai" id="simOut"></div>';
     }
     box.innerHTML = h;
     Array.prototype.forEach.call(box.querySelectorAll('[data-sim]'), function (el) { el.onclick = function () { openProduct(simList[+el.getAttribute('data-sim')].code); }; });
     var b = $('#bSimAI'); if (b) b.onclick = simInsight;
+    bgPrices(simList.slice(0, 8).map(function (r) { return r.code; })).then(function () {
+      Array.prototype.forEach.call(document.querySelectorAll('#simCard [data-pc]'), function (el) { var bp = priceBest(el.getAttribute('data-pc')); if (bp) { el.textContent = bp.cur + ' ' + bp.price; el.style.display = ''; } });
+    });
   }
-  function compact(r) { var m = minMine(r.code); return { name: r.name, brand: r.brand, size: r.qty, nutriscore: r.ns, nova: r.nova, organic: r.org, sugar_g_100g: r.sugar, salt_g_100g: r.salt, sat_fat_g_100g: r.sat, kcal_100g: r.kcal, red_flags: r.red, caution_flags: r.amber, my_lowest_price: m ? m.cur + ' ' + m.price : null, active_promo: (activePromoOf(r.code) || {}).promo ? activePromoOf(r.code).promo.mech : null, saved: fmtDate(r.updatedAt || r.savedAt || '') }; }
+  function compact(r) { var m = minMine(r.code); return { name: r.name, brand: r.brand, size: r.qty, nutriscore: r.ns, nova: r.nova, organic: r.org, sugar_g_100g: r.sugar, salt_g_100g: r.salt, sat_fat_g_100g: r.sat, kcal_100g: r.kcal, red_flags: r.red, caution_flags: r.amber, my_lowest_price: (function () { var q = priceBest(r.code); return q ? q.cur + ' ' + q.price + ' at ' + q.store : (m ? m.cur + ' ' + m.price : null); })(), active_promo: (activePromoOf(r.code) || {}).promo ? activePromoOf(r.code).promo.mech : null, saved: fmtDate(r.updatedAt || r.savedAt || '') }; }
   async function simInsight() {
     var out = $('#simOut'), btn = $('#bSimAI'), me = recOf(Object.assign({ code: cur.code }, cur.p));
     btn.disabled = true; out.className = 'ai muted'; out.textContent = 'Comparing brands…';
@@ -560,27 +620,73 @@
     } catch (e) { toast('Could not save file'); }
   }
   function stamp() { return isoDay(new Date().toISOString()); }
-  function exportCsv(rows) {
-    var data = exportRows(rows), cols = Object.keys(data[0] || { Barcode: 1 });
-    var csv = '\ufeff' + cols.join(',') + '\r\n' + data.map(function (r) { return cols.map(function (c) { return '"' + String(r[c]).replace(/"/g, '""') + '"'; }).join(','); }).join('\r\n');
-    saveOut('Food Scanner database v' + VERSION + ' ' + stamp() + '.csv', 'text/csv', toB64(new TextEncoder().encode(csv)));
-  }
-  function exportXlsx(rows) {
-    if (!window.XLSX) { toast('Excel library missing'); return; }
-    var wb = XLSX.utils.book_new(), data = exportRows(rows), ws = XLSX.utils.json_to_sheet(data.length ? data : [{ Barcode: '' }]);
-    ws['!cols'] = [14, 34, 18, 10, 24, 11, 6, 8, 12, 11, 13, 10, 9, 9, 14, 9, 12, 12, 9, 11].map(function (w) { return { wch: w }; });
-    if (data.length) ws['!autofilter'] = { ref: 'A1:' + String.fromCharCode(64 + Object.keys(data[0]).length) + (data.length + 1) };
-    XLSX.utils.book_append_sheet(wb, ws, 'Products');
-    var pr = [], allp = store('fs_prices') || {}, db = dbLoad();
-    Object.keys(allp).forEach(function (code) { (allp[code] || []).forEach(function (x) { pr.push({ 'Barcode': code, 'Product': db[code] ? db[code].name : '', 'Brand': db[code] ? db[code].brand : '', 'Store': x.store, 'Branch / area': x.branch || '', 'Price': x.price, 'Currency': x.cur, 'Date': isoDay(x.ts), 'On promotion': x.promo ? 'Yes' : 'No', 'Promo mechanic': x.promo ? x.promo.mech : '', 'Regular price': x.promo && x.promo.regular ? x.promo.regular : '', 'Promo ends': x.promo && x.promo.until ? x.promo.until : '', 'Latitude': x.lat == null ? '' : x.lat, 'Longitude': x.lon == null ? '' : x.lon }); }); });
-    var ws2 = XLSX.utils.json_to_sheet(pr.length ? pr : [{ Barcode: '', Product: '', Store: '', Price: '' }]);
-    ws2['!cols'] = [14, 34, 18, 20, 20, 9, 9, 12, 11, 22, 14, 12, 11, 11].map(function (w) { return { wch: w }; });
-    XLSX.utils.book_append_sheet(wb, ws2, 'My prices');
+  function periodOf() { return { from: $('#dFrom') ? $('#dFrom').value : '', to: $('#dTo') ? $('#dTo').value : '' }; }
+  function inPeriod(d, per) { d = String(d || '').slice(0, 10); if (!d) return false; if (per.from && d < per.from) return false; if (per.to && d > per.to) return false; return true; }
+  function avg(list, k) { var v = list.filter(function (x) { return x[k] != null; }); return v.length ? Math.round(v.reduce(function (s, x) { return s + x[k]; }, 0) / v.length * 100) / 100 : ''; }
+
+  function buildTables(rows, per) {
+    var db = dbLoad(), all = Object.keys(db).map(function (k) { return db[k]; }), codes = {}, T = {};
+    rows.forEach(function (x) { codes[x.code] = 1; });
+    var scope = all.filter(function (x) { return codes[x.code] || (x.simTo && codes[x.simTo]); });
+    var inScope = {}; scope.forEach(function (x) { inScope[x.code] = 1; });
+    var roleOf = function (x) { return x.via === 'scan' ? 'Scanned' : 'Alternative'; };
+
+    T['Products'] = exportRows(rows);
+
+    var bc = [];
+    rows.filter(function (x) { return x.via === 'scan'; }).forEach(function (sc) {
+      [sc].concat(all.filter(function (a) { return a.simTo === sc.code && a.code !== sc.code; })).forEach(function (x) {
+        var b = priceBest(x.code), pa = activePromoOf(x.code);
+        bc.push({ 'Compared with': sc.name, 'Role': x.code === sc.code ? 'Scanned' : 'Alternative', 'Brand': x.brand, 'Product': x.name, 'Size': x.qty, 'Nutri-Score': x.ns, 'NOVA': x.nova == null ? '' : x.nova, 'Organic': x.org ? 'Yes' : 'No', 'Sugar g/100g': x.sugar == null ? '' : x.sugar, 'Salt g/100g': x.salt == null ? '' : x.salt, 'Sat fat g/100g': x.sat == null ? '' : x.sat, 'kcal/100g': x.kcal == null ? '' : x.kcal, 'Red flags': x.red, 'Cautions': x.amber, 'Lowest recent price': b ? b.price : '', 'Currency': b ? b.cur : '', 'Store': b ? b.store : '', 'Active promo': pa && pa.promo ? pa.promo.mech : '', 'Last updated': isoDay(x.updatedAt) });
+      });
+    });
+    T['Brand comparison'] = bc;
+
+    var g = {};
+    scope.forEach(function (x) { var k = (x.cat || '-') + '|' + (x.brand || '-'); (g[k] = g[k] || []).push(x); });
+    T['Brand summary'] = Object.keys(g).sort().map(function (k) {
+      var l = g[k], gr = l.map(function (x) { return RANK[x.ns]; }).filter(Boolean), pr = l.map(function (x) { return priceBest(x.code); }).filter(Boolean).map(function (x) { return x.price; });
+      return { 'Category': l[0].cat || '', 'Brand': l[0].brand || '', 'Products': l.length, 'Avg sugar g/100g': avg(l, 'sugar'), 'Avg salt g/100g': avg(l, 'salt'), 'Avg sat fat g/100g': avg(l, 'sat'), 'Avg kcal/100g': avg(l, 'kcal'), 'Best Nutri-Score': gr.length ? 'ABCDE'.charAt(Math.min.apply(null, gr) - 1) : '', 'Worst Nutri-Score': gr.length ? 'ABCDE'.charAt(Math.max.apply(null, gr) - 1) : '', 'Organic %': Math.round(l.filter(function (x) { return x.org; }).length / l.length * 100), 'Avg red flags': avg(l, 'red'), 'Lowest recent price': pr.length ? Math.min.apply(null, pr) : '', 'Products on promo': l.filter(function (x) { return activePromoOf(x.code); }).length, 'Last updated': l.map(function (x) { return isoDay(x.updatedAt); }).sort().pop() };
+    });
+
+    var pr = [], mine = store('fs_prices') || {}, hist = store('fs_pricehist') || {};
+    function addP(code, x, date, src) {
+      if (!inScope[code] || !inPeriod(date, per)) return; var d = db[code] || {};
+      pr.push({ 'Barcode': code, 'Product': d.name || '', 'Brand': d.brand || '', 'Role': d.via ? roleOf(d) : '', 'Store': x.store, 'Branch / area': x.branch || '', 'Price': x.price, 'Currency': x.cur, 'Price date': date, 'Source': src, 'On promotion': x.promo ? 'Yes' : 'No', 'Promo mechanic': x.promo ? x.promo.mech : '', 'Regular price': x.promo && x.promo.regular ? x.promo.regular : '', 'Promo ends': x.promo && x.promo.until ? x.promo.until : '', 'Latitude': x.lat == null ? '' : x.lat, 'Longitude': x.lon == null ? '' : x.lon });
+    }
+    Object.keys(mine).forEach(function (c) { (mine[c] || []).forEach(function (x) { addP(c, x, isoDay(x.ts), 'My entry'); }); });
+    Object.keys(hist).forEach(function (c) { (hist[c] || []).forEach(function (x) { addP(c, x, String(x.date).slice(0, 10), 'Open Prices'); }); });
+    pr.sort(function (x, y) { return x.Product === y.Product ? (x['Price date'] < y['Price date'] ? 1 : -1) : String(x.Product).localeCompare(String(y.Product)); });
+    T['Prices'] = pr;
+
     var pc = [], allc = store('fs_promo') || {};
-    Object.keys(allc).forEach(function (code) { var c = allc[code]; pc.push({ 'Barcode': code, 'Product': db[code] ? db[code].name : '', 'Brand': db[code] ? db[code].brand : '', 'Checked': isoDay(new Date(c.ts).toISOString()), 'Live web search': c.live ? 'Yes' : 'No', 'AI summary': String(c.text).replace(/\*\*/g, ''), 'Sources': (c.sources || []).map(function (s) { return s.title || s.uri; }).join('; ') }); });
-    var ws3 = XLSX.utils.json_to_sheet(pc.length ? pc : [{ Barcode: '', Product: '', Checked: '', 'AI summary': '' }]);
-    ws3['!cols'] = [14, 30, 16, 12, 14, 90, 40].map(function (w) { return { wch: w }; });
-    XLSX.utils.book_append_sheet(wb, ws3, 'Promo checks');
+    Object.keys(allc).forEach(function (code) { var c = allc[code], d = isoDay(new Date(c.ts).toISOString()); if (!inScope[code] || !inPeriod(d, per)) return; pc.push({ 'Barcode': code, 'Product': db[code] ? db[code].name : '', 'Brand': db[code] ? db[code].brand : '', 'Checked': d, 'Live web search': c.live ? 'Yes' : 'No', 'AI summary': String(c.text).replace(/\*\*/g, ''), 'Sources': (c.sources || []).map(function (s) { return s.title || s.uri; }).join('; ') }); });
+    T['Promo checks'] = pc;
+
+    var st = settings(), cnt = { scan: 0, alt: 0 }; scope.forEach(function (x) { if (x.via === 'scan') cnt.scan++; else cnt.alt++; });
+    var cfg = [['App', 'Food Scanner'], ['App version', VERSION], ['Exported on', stamp()], ['Period from', per.from || 'all'], ['Period to', per.to || 'all'], ['Search filter', dbFilter.q || ''], ['Category filter', dbFilter.cat || 'all'], ['Brand filter', dbView.brand || 'all'], ['Nutri-Score filter', dbView.ns || 'any'], ['Organic only', dbView.org ? 'Yes' : 'No'],
+      ['Products in export', rows.length], ['Scanned products in scope', cnt.scan], ['Alternative brand products in scope', cnt.alt], ['Price rows in period', pr.length], ['Promo checks in period', pc.length],
+      ['Halal flags', st.halal === false ? 'Off' : 'On'], ['Vegan flags', st.vegan ? 'On' : 'Off'], ['My allergens', st.allergens || ''], ['Default currency', st.currency || 'AED'], ['Gemini model', gModel()], ['Gemini key saved', st.key ? 'Yes' : 'No'], ['Price sources', 'Open Prices (community) and my own entries; not live shelf prices']];
+    T['Config'] = cfg.map(function (r) { return { 'Setting': r[0], 'Value': r[1] }; });
+    return T;
+  }
+  var TABLES = ['Products', 'Brand comparison', 'Brand summary', 'Prices', 'Promo checks', 'Config'];
+  function exportCsv(rows, table, per) {
+    var data = buildTables(rows, per)[table] || []; if (!data.length) { toast('No rows in ' + table + ' for this selection'); return; }
+    var cols = Object.keys(data[0]);
+    var csv = '\ufeff' + cols.join(',') + '\r\n' + data.map(function (r) { return cols.map(function (c) { return '"' + String(r[c] == null ? '' : r[c]).replace(/"/g, '""') + '"'; }).join(','); }).join('\r\n');
+    saveOut('Food Scanner ' + table + ' v' + VERSION + ' ' + stamp() + '.csv', 'text/csv', toB64(new TextEncoder().encode(csv)));
+  }
+  function exportXlsx(rows, per) {
+    if (!window.XLSX) { toast('Excel library missing'); return; }
+    var T = buildTables(rows, per), wb = XLSX.utils.book_new();
+    TABLES.forEach(function (name) {
+      var data = T[name]; if (!data.length) data = [{ 'No data for this selection': '' }];
+      var ws = XLSX.utils.json_to_sheet(data), cols = Object.keys(data[0]);
+      ws['!cols'] = cols.map(function (c) { var w = String(c).length; data.slice(0, 60).forEach(function (r) { w = Math.max(w, Math.min(60, String(r[c] == null ? '' : r[c]).length)); }); return { wch: Math.max(8, Math.min(60, w + 2)) }; });
+      if (name !== 'Config') ws['!autofilter'] = { ref: ws['!ref'] };
+      XLSX.utils.book_append_sheet(wb, ws, name);
+    });
     saveOut('Food Scanner database v' + VERSION + ' ' + stamp() + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', XLSX.write(wb, { bookType: 'xlsx', type: 'base64' }));
   }
 
@@ -588,7 +694,7 @@
     stopCam(); show('history');
     var db = dbLoad(), all = Object.keys(db).map(function (k) { return db[k]; });
     var cats = {}, brands = {}; all.forEach(function (x) { if (x.cat) cats[x.cat] = (cats[x.cat] || 0) + 1; if (x.brand) brands[x.brand] = 1; });
-    var sel = 'style="padding:10px;border-radius:10px;background:#0b1a12;color:#fff;border:1px solid #2a6b47;min-width:0;flex:1"';
+    var sel = 'style="padding:10px;border-radius:10px;background:var(--bg);color:var(--txt);border:1px solid var(--line2);min-width:0;flex:1"';
     var h = '<div class="card"><h3>Saved products</h3><div id="dStats" class="note" style="margin:0 0 8px"></div>' +
       '<input id="dq" placeholder="Search name, brand or category" value="' + esc(dbFilter.q) + '" style="width:100%">' +
       '<div class="row"><select id="dcat" ' + sel + '><option value="">All categories</option>' + Object.keys(cats).sort().map(function (c) { return '<option value="' + esc(c) + '"' + (dbFilter.cat === c ? ' selected' : '') + '>' + esc(c) + ' (' + cats[c] + ')</option>'; }).join('') + '</select>' +
@@ -597,7 +703,10 @@
       '<label class="sw" style="border:0;flex:1;padding:0 4px"><span>Organic only</span><input type="checkbox" id="dorg"' + (dbView.org ? ' checked' : '') + '></label></div>' +
       '<div class="row"><button class="btn' + (dbView.view === 'table' ? '' : ' ghost') + '" id="vTable" style="flex:1">Table</button><button class="btn' + (dbView.view === 'cards' ? '' : ' ghost') + '" id="vCards" style="flex:1">Cards</button></div></div>' +
       '<div id="dlist"></div>' +
-      '<div class="card"><h3>Export</h3><div class="note" style="margin:0 0 8px">Exports what you see (current filters). The Excel file also has a "My prices" sheet. Files go to your Downloads folder.</div><div class="row"><button class="btn" id="dXlsx" style="flex:1">Excel (.xlsx)</button><button class="btn" id="dCsv" style="flex:1">CSV</button></div></div>' +
+      '<div class="card"><h3>Export</h3><div class="muted">Period covered by prices and promo checks</div><div class="row"><input id="dFrom" type="date" value="' + esc(dbView.from || '') + '"><input id="dTo" type="date" value="' + esc(dbView.to || '') + '"></div><div class="chips"><span class="chip" data-p="7">7 days</span><span class="chip" data-p="30">30 days</span><span class="chip" data-p="90">90 days</span><span class="chip" data-p="365">1 year</span><span class="chip" data-p="0">All dates</span></div>' +
+      '<div class="note" style="margin:0 0 8px">Exports what you see (current filters), including the other brands compared with each scanned product.</div>' +
+      '<div class="row"><button class="btn full" id="dXlsx">Excel: all sheets (.xlsx)</button></div><div class="note" style="margin:0">Sheets: Products, Brand comparison, Brand summary, Prices, Promo checks, Config.</div>' +
+      '<div class="row"><select id="dTable" ' + sel + '>' + TABLES.map(function (t) { return '<option>' + t + '</option>'; }).join('') + '</select><button class="btn" id="dCsv">CSV</button></div><div class="note" style="margin:0">CSV exports the one table you pick. Files go to your Downloads folder.</div></div>' +
       '<div class="card"><h3>Ask AI about your saved products</h3><div class="ai muted" id="dOut">Ask anything, e.g. "Which saved milk has the least sugar?" or "What did I save this week?"</div><div class="row"><input id="dAsk" placeholder="Your question"><button class="btn" id="dGo">Ask</button></div></div>' +
       '<div class="row"><button class="btn ghost full" id="dClear">Clear all saved products</button></div>' +
       '<div class="note" style="text-align:center;margin-top:10px">Food Scanner v' + esc(VERSION) + '</div>';
@@ -632,7 +741,7 @@
               else if (k === 'price') v = m ? esc(m.cur + ' ' + m.price) : '';
               else if (k === 'updatedAt') v = esc(fmtDate(x.updatedAt));
               else if (k === 'via') v = x.via === 'scan' ? 'Scanned' : 'Alternative';
-              else if (k === 'red') v = x.red ? '<b style="color:#ff7a70">' + x.red + '</b>' : '0';
+              else if (k === 'red') v = x.red ? '<b style="color:var(--redtxt)">' + x.red + '</b>' : '0';
               else v = esc(x[k] == null ? '' : x[k]);
               return '<td' + (k === 'name' ? ' class="fc"' : '') + '>' + v + '</td>';
             }).join('') + '</tr>';
@@ -656,8 +765,11 @@
     $('#dorg').onchange = function () { dbView.org = this.checked; list(); };
     $('#vTable').onclick = function () { dbView.view = 'table'; showDb(); };
     $('#vCards').onclick = function () { dbView.view = 'cards'; showDb(); };
-    $('#dXlsx').onclick = function () { exportXlsx(shown); };
-    $('#dCsv').onclick = function () { exportCsv(shown); };
+    $('#dXlsx').onclick = function () { dbView.from = $('#dFrom').value; dbView.to = $('#dTo').value; exportXlsx(shown, periodOf()); };
+    $('#dCsv').onclick = function () { dbView.from = $('#dFrom').value; dbView.to = $('#dTo').value; exportCsv(shown, $('#dTable').value, periodOf()); };
+    Array.prototype.forEach.call(document.querySelectorAll('[data-p]'), function (c) {
+      c.onclick = function () { var n = +c.getAttribute('data-p'); if (!n) { $('#dFrom').value = ''; $('#dTo').value = ''; return; } var t = new Date(), f = new Date(Date.now() - n * 864e5); $('#dTo').value = isoDay(t.toISOString()); $('#dFrom').value = isoDay(f.toISOString()); };
+    });
     $('#dGo').onclick = async function () {
       var qn = $('#dAsk').value.trim(); if (!qn) { toast('Type a question'); return; }
       var out = $('#dOut'), btn = this; btn.disabled = true; out.className = 'ai muted'; out.textContent = 'Thinking…';
