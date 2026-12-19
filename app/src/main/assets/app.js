@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   var L = window.Logic;
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
   try { if (window.Android && Android.version) VERSION = Android.version(); } catch (e) {}
   document.getElementById('ver').textContent = 'v' + VERSION;
 
@@ -86,7 +86,7 @@
 
   /* ---------- lookup ---------- */
   var HOSTS = ['world.openfoodfacts.org', 'world.openproductsfacts.org', 'world.openbeautyfacts.org'];
-  var FIELDS = 'code,product_name,product_name_en,generic_name,brands,quantity,serving_size,image_front_url,image_front_small_url,labels,labels_tags,categories,origins,manufacturing_places,countries,stores,packaging,ingredients_text,ingredients_text_en,allergens_tags,traces_tags,additives_tags,nutriscore_grade,nova_group,ecoscore_grade,environmental_score_grade,ingredients_analysis_tags,nutriments,expiration_date,conservation_conditions,link,ingredients_from_palm_oil_n';
+  var FIELDS = 'code,product_name,product_name_en,generic_name,brands,quantity,serving_size,image_front_url,image_front_small_url,labels,labels_tags,categories,origins,manufacturing_places,countries,stores,packaging,ingredients_text,ingredients_text_en,allergens_tags,traces_tags,additives_tags,nutriscore_grade,nova_group,ecoscore_grade,environmental_score_grade,ingredients_analysis_tags,nutriments,expiration_date,conservation_conditions,link,ingredients_from_palm_oil_n,categories_tags,product_quantity,product_quantity_unit';
 
   async function lookup(code) {
     var netErr = false;
@@ -170,6 +170,9 @@
 
     h += expiryCard();
     h += flagsCard(p);
+    h += priceShell();
+    h += promoCard();
+    h += similarShell();
     h += aiCard();
 
     var ing = p.ingredients_text_en || p.ingredients_text;
@@ -203,7 +206,7 @@
 
     h += '<div class="note">Data: ' + esc(cur.src) + ' (community database, may be incomplete or outdated).</div>';
     h += '<div class="row" style="margin-top:12px"><button class="btn full" id="bAgain">Scan another product</button></div>';
-    $('#vRes').innerHTML = h; $('#vRes').scrollTop = 0; wireResult();
+    $('#vRes').innerHTML = h; $('#vRes').scrollTop = 0; wireResult(); wirePromo(); loadPrices(); loadSimilar();
   }
   function flagsCard(p) {
     var r = window.Flags.analyse(p, settings()), h = '<div class="card"><h3>Ingredient check</h3>';
@@ -253,11 +256,129 @@
       '<label class="sw"><span>Flag halal concerns<br><span class="muted">pork, gelatine, alcohol, carmine…</span></span><input type="checkbox" id="sHalal"' + (s.halal ? ' checked' : '') + '></label>' +
       '<label class="sw"><span>Flag non-vegan ingredients</span><input type="checkbox" id="sVegan"' + (s.vegan ? ' checked' : '') + '></label>' +
       '<div style="margin-top:10px" class="muted">My allergens (comma separated)</div><textarea id="sAll" rows="2" placeholder="e.g. peanut, sesame, milk">' + esc(s.allergens || '') + '</textarea></div>' +
+      '<div class="card"><h3>My prices</h3><div class="muted">Default currency when adding a price</div><input id="sCur" value="' + esc(s.currency || 'AED') + '" style="width:100%;margin-top:6px"></div>' +
       '<div class="card"><h3>AI explanation (Gemini)</h3><div class="muted">Paste your free Gemini API key from aistudio.google.com/apikey. It stays on this phone and is only sent to Google when you tap Explain.</div><input id="sKey" type="password" placeholder="Gemini API key" value="' + esc(s.key || '') + '" style="width:100%;margin-top:8px"></div>' +
       '<div class="row"><button class="btn full" id="sSave">Save</button></div><div class="note" style="text-align:center">Food Scanner v' + esc(VERSION) + '</div>';
-    $('#sSave').onclick = function () { store('fs_settings', { halal: $('#sHalal').checked, vegan: $('#sVegan').checked, allergens: $('#sAll').value.trim(), key: $('#sKey').value.trim() }); toast('Saved'); goScan(); };
+    $('#sSave').onclick = function () { store('fs_settings', { halal: $('#sHalal').checked, vegan: $('#sVegan').checked, allergens: $('#sAll').value.trim(), currency: ($('#sCur').value.trim() || 'AED').toUpperCase(), key: $('#sKey').value.trim() }); toast('Saved'); goScan(); };
   }
   $('#btnSet').onclick = showSettings;
+  /* ---------- prices ---------- */
+  var pos = null;
+  function getPos(force) {
+    return new Promise(function (res) {
+      if (pos && !force && Date.now() - pos.t < 300000) return res(pos);
+      if (!navigator.geolocation) return res(null);
+      navigator.geolocation.getCurrentPosition(function (p) { pos = { lat: p.coords.latitude, lon: p.coords.longitude, t: Date.now() }; res(pos); }, function () { res(null); }, { enableHighAccuracy: false, timeout: 12000, maximumAge: 120000 });
+    });
+  }
+  function km(a, b, c, d) {
+    var R = 6371, t = Math.PI / 180, x = (c - a) * t, y = (d - b) * t;
+    var h = Math.sin(x / 2) * Math.sin(x / 2) + Math.cos(a * t) * Math.cos(c * t) * Math.sin(y / 2) * Math.sin(y / 2);
+    return 2 * R * Math.asin(Math.sqrt(h));
+  }
+  function ageOf(d) {
+    var t = typeof d === 'number' ? d : Date.parse(d); if (!t) return { txt: '', old: false };
+    var days = Math.max(0, Math.round((Date.now() - t) / 864e5));
+    var txt = days === 0 ? 'today' : days === 1 ? 'yesterday' : days < 60 ? days + ' days ago' : days < 700 ? Math.round(days / 30) + ' months ago' : Math.round(days / 365) + ' years ago';
+    return { txt: txt, old: days > 90 };
+  }
+  function promoActive(pr) {
+    if (!pr) return false;
+    if (pr.until) return pr.until >= isoDay(new Date().toISOString());
+    if (pr.rep) return (Date.now() - Date.parse(pr.rep)) / 864e5 <= 30;
+    return true;
+  }
+  function activePromoOf(code) {
+    var m = null; ((store('fs_prices') || {})[code] || []).forEach(function (x) { if (x.promo && promoActive(x.promo)) m = x; });
+    return m;
+  }
+  function priceShell() { return '<div class="card" id="priceCard"><h3>Prices & stores</h3><div class="spin" style="padding:14px">Finding prices near you…</div></div>'; }
+  function myPrices() { return (store('fs_prices') || {})[cur.code] || []; }
+
+  async function fetchOnline() {
+    try {
+      var r = await fetch('https://prices.openfoodfacts.org/api/v1/prices?product_code=' + encodeURIComponent(cur.code) + '&order_by=-date&size=60');
+      if (!r.ok) return { err: true, items: [] };
+      var j = await r.json(), arr = j.items || j.results || [], out = [], seen = {};
+      arr.forEach(function (x) {
+        var l = x.location || {}, name = l.osm_name || l.osm_brand || l.osm_display_name || ('Store #' + (x.location_id || '?'));
+        var key = (x.location_id || name) + '|' + x.currency; if (seen[key]) return; seen[key] = 1;
+        var br = [l.osm_address_city, l.osm_address_postcode].filter(Boolean).join(' ');
+        if (!br && l.osm_display_name && l.osm_display_name !== name) br = String(l.osm_display_name).split(',').slice(1, 3).join(',').trim();
+        out.push({ store: name, branch: br, price: +x.price, cur: x.currency, date: x.date, lat: l.osm_lat, lon: l.osm_lon, src: 'online', country: l.osm_address_country, promo: x.price_is_discounted ? { mech: 'Discount reported by a shopper', regular: x.price_without_discount ? +x.price_without_discount : null, until: null, rep: x.date } : null });
+      });
+      return { items: out };
+    } catch (e) { return { err: true, items: [] }; }
+  }
+
+  async function loadPrices() {
+    var box = $('#priceCard'); if (!box || !cur) return;
+    var p = await getPos(false), on = await fetchOnline();
+    var mine = myPrices().map(function (x) { return { store: x.store, branch: x.branch, price: x.price, cur: x.cur, date: x.ts, lat: x.lat, lon: x.lon, src: 'mine', id: x.ts, promo: x.promo || null }; });
+    var all = on.items.concat(mine);
+    all.forEach(function (x) { x.d = (p && x.lat != null && x.lon != null) ? km(p.lat, p.lon, +x.lat, +x.lon) : null; });
+    var near = all.filter(function (x) { return x.d != null && x.d <= 10; }).sort(function (a, b) { return a.d - b.d; });
+    var other = all.filter(function (x) { return !(x.d != null && x.d <= 10); }).sort(function (a, b) { return (a.d == null ? 1e9 : a.d) - (b.d == null ? 1e9 : b.d); });
+    function lowest(list) { var m = {}; list.forEach(function (x) { if (ageOf(x.date).old) return; if (x.promo && !promoActive(x.promo)) return; if (m[x.cur] == null || x.price < m[x.cur]) m[x.cur] = x.price; }); return m; }
+    var lo = lowest(all);
+    function promoLine(x) {
+      if (!x.promo) return '';
+      var on = promoActive(x.promo);
+      return '<span style="color:' + (on ? '#ffd166' : '#8fb59f') + '">🏷 ' + esc(x.promo.mech || 'Promotion') + (x.promo.regular ? ' · was ' + esc(x.cur) + ' ' + x.promo.regular : '') + (x.promo.until ? ' · ' + (on ? 'until ' : 'ended ') + esc(fmtDate(x.promo.until)) : (on ? '' : ' · ended?')) + '</span>';
+    }
+    function row(x) {
+      var ag = ageOf(x.date);
+      return '<div class="prow' + (x.price === lo[x.cur] && all.length > 1 ? ' low' : '') + '"><div class="l"><b>' + esc(x.store) + (x.src === 'mine' ? ' <span style="display:inline;color:#7CFC9A">· mine</span>' : '') + '</b><span>' + esc(x.branch || (x.country || '')) + (x.d != null ? ' · ' + (x.d < 1 ? Math.round(x.d * 1000) + ' m' : x.d.toFixed(1) + ' km') : '') + '</span>' + promoLine(x) + '</div><div class="r"><b>' + esc(x.cur) + ' ' + (Math.round(x.price * 100) / 100) + '</b><span class="' + (ag.old ? 'old' : '') + '">' + esc(ag.txt) + (ag.old ? ' (old)' : '') + (x.src === 'mine' ? '<button class="x" data-del="' + x.id + '">✕</button>' : '') + '</span></div></div>';
+    }
+    var h = '<h3>Prices & stores</h3>';
+    if (!p) h += '<div class="note" style="margin:0 0 6px">Location is off, so prices are not sorted by distance. Allow location to see what is near you.</div>';
+    h += '<div class="sub">Near you (within 10 km)</div>' + (near.length ? near.slice(0, 8).map(row).join('') : '<div class="muted" style="padding:6px 0">No price reported near you yet.</div>');
+    h += '<div class="sub">Other locations</div>' + (other.length ? other.slice(0, 8).map(row).join('') : '<div class="muted" style="padding:6px 0">No other prices found.</div>');
+    if (on.err) h += '<div class="note">Online prices could not be loaded. Check your internet.</div>';
+    h += '<div class="note">Prices are community-reported (Open Prices) and your own entries, not live shelf prices. Check the shelf tag. The lowest recent price (under 90 days) is highlighted.</div>';
+    h += '<div class="row"><button class="btn" id="bAddP">＋ Add price I see here</button><button class="btn ghost" id="bLoc">Update location</button></div><div id="addP"></div>';
+    box.innerHTML = h;
+    $('#bLoc').onclick = async function () { pos = null; box.querySelector('.row').insertAdjacentHTML('beforebegin', ''); await getPos(true); loadPrices(); };
+    $('#bAddP').onclick = openAddPrice;
+    Array.prototype.forEach.call(box.querySelectorAll('[data-del]'), function (b) {
+      b.onclick = function () { var all2 = store('fs_prices') || {}; all2[cur.code] = (all2[cur.code] || []).filter(function (x) { return String(x.ts) !== b.getAttribute('data-del'); }); store('fs_prices', all2); loadPrices(); };
+    });
+  }
+
+  async function nearbyShops(p) {
+    if (!p) return [];
+    try {
+      var q = '[out:json][timeout:8];nwr(around:200,' + p.lat + ',' + p.lon + ')[shop];out tags center 12;';
+      var r = await fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(q));
+      var j = await r.json(), seen = {}, out = [];
+      (j.elements || []).forEach(function (e) {
+        var t = e.tags || {}; if (!t.name || seen[t.name]) return; seen[t.name] = 1;
+        out.push({ name: t.name, branch: t['addr:suburb'] || t['addr:street'] || t['addr:city'] || t.branch || '' });
+      });
+      return out.slice(0, 6);
+    } catch (e) { return []; }
+  }
+  async function openAddPrice() {
+    var box = $('#addP'); box.innerHTML = '<div class="muted" style="padding:8px 0">Finding stores near you…</div>';
+    var p = await getPos(false), shops = await nearbyShops(p), s = settings();
+    var h = '<div class="card" style="margin:8px 0 0">' + (shops.length ? '<div class="muted">Tap the store you are in:</div><div class="chips">' + shops.map(function (x, i) { return '<span class="chip" data-s="' + i + '">' + esc(x.name) + '</span>'; }).join('') + '</div>' : '<div class="muted">Type the store and branch.</div>') +
+      '<div class="row"><input id="pStore" placeholder="Store (e.g. Carrefour)"></div><div class="row"><input id="pBranch" placeholder="Branch / area (e.g. Al Rigga)"></div>' +
+      '<div class="row"><input id="pPrice" inputmode="decimal" placeholder="Price"><input id="pCur" value="' + esc(s.currency || 'AED') + '" style="max-width:90px"></div>' +
+      '<label class="sw" style="border:0"><span>On promotion?</span><input type="checkbox" id="pPromo"></label><div id="pPromoBox" style="display:none"><div class="chips">' + ['% off', 'Buy 1 Get 1', '2 for a set price', 'Multi-buy', 'Bundle', 'Loyalty price'].map(function (m) { return '<span class="chip" data-m="' + m + '">' + m + '</span>'; }).join('') + '</div><div class="row"><input id="pMech" placeholder="Mechanic (e.g. 20% off, Buy 2 Get 1 free)"></div><div class="row"><input id="pReg" inputmode="decimal" placeholder="Regular price"><input id="pUntil" type="date"></div><div class="note">Regular price and the date the promotion ends (optional).</div></div>' +
+      '<div class="row"><button class="btn" id="pSave">Save price</button><button class="btn ghost" id="pCancel">Cancel</button></div></div>';
+    box.innerHTML = h;
+    Array.prototype.forEach.call(box.querySelectorAll('[data-s]'), function (c) { c.onclick = function () { var x = shops[+c.getAttribute('data-s')]; $('#pStore').value = x.name; $('#pBranch').value = x.branch; }; });
+    $('#pCancel').onclick = function () { box.innerHTML = ''; };
+    $('#pPromo').onchange = function () { $('#pPromoBox').style.display = this.checked ? '' : 'none'; };
+    Array.prototype.forEach.call(box.querySelectorAll('[data-m]'), function (c) { c.onclick = function () { $('#pMech').value = c.getAttribute('data-m'); }; });
+    $('#pSave').onclick = function () {
+      var price = parseFloat(String($('#pPrice').value).replace(',', '.')), st = $('#pStore').value.trim();
+      if (!st || !(price > 0)) { toast('Enter the store and a price'); return; }
+      var all = store('fs_prices') || {}; (all[cur.code] = all[cur.code] || []).push({ store: st, branch: $('#pBranch').value.trim(), price: price, cur: ($('#pCur').value.trim() || 'AED').toUpperCase(), lat: p ? p.lat : null, lon: p ? p.lon : null, ts: Date.now(), promo: $('#pPromo').checked ? { mech: $('#pMech').value.trim() || 'Promotion', regular: parseFloat(String($('#pReg').value).replace(',', '.')) || null, until: $('#pUntil').value || null } : null });
+      store('fs_prices', all); toast('Price saved'); loadPrices();
+    };
+  }
+
   function wireResult() {
     var ai = $('#bAI'); if (ai) ai.onclick = askAI;
     var a = $('#bAgain'); if (a) a.onclick = goScan;
@@ -266,24 +387,286 @@
 
   /* ---------- history ---------- */
   function addHistory(c) {
+    c.p.code = c.p.code || c.code; dbSave(c.p, 'scan');
     var p = c.p, h = (store('fs_hist') || []).filter(function (x) { return x.code !== c.code; });
     h.unshift({ code: c.code, name: p.product_name_en || p.product_name || 'Unnamed', brand: p.brands || '', img: p.image_front_small_url || p.image_front_url || '', org: L.isOrganic(p.labels_tags, p.labels), ts: Date.now() });
     store('fs_hist', h.slice(0, 50));
   }
-  function showHistory() {
-    stopCam(); show('history');
-    var h = store('fs_hist') || [], ex = store('fs_expiry') || [], html = '<div class="note" style="margin:4px 0 8px">Scan history (stored on this phone only)</div>';
-    if (!h.length) html += '<div class="card muted">No scans yet.</div>';
-    h.forEach(function (x, i) {
-      var e = (store('fs_expiry') || {})[x.code], tag = '';
-      if (e) { var st = L.expiryStatus(L.daysUntil(e.iso)); tag = '<span class="badge ' + st.cls + '">' + esc(st.text) + '</span>'; }
-      html += '<div class="hrow" data-i="' + i + '">' + (x.img ? '<img src="' + esc(x.img) + '" alt="">' : '<img alt="">') + '<div class="m"><b>' + esc(x.name) + '</b><span class="muted">' + esc(x.brand) + '</span><div>' + (x.org ? '<span class="badge good">Organic</span>' : '') + tag + '</div></div></div>';
+  function showHistory() { showDb(); }
+
+
+  /* ---------- promotions (AI web check) ---------- */
+  function promoCard() {
+    var c = (store('fs_promo') || {})[cur.code], h = '<div class="card" id="promoCard"><h3>Promotions & mechanics</h3>';
+    h += '<div id="promoOut" class="ai' + (c ? '' : ' muted') + '">' + (c ? promoHtml(c) : 'Check current offers for this brand and the other brands: promotion, mechanic (e.g. 20% off, Buy 1 Get 1), price, retailer and end date.') + '</div>';
+    return h + '<div class="row"><button class="btn full" id="bPromo">🏷 ' + (c ? 'Check again' : 'Check promotions online (AI)') + '</button></div><div class="note">The AI searches the web for current UAE offers. It can miss in-store deals, so verify at the shelf. Offers you log with "On promotion" also show in the price list.</div></div>';
+  }
+  function promoHtml(c) {
+    return md(c.text) + '<div class="note" style="margin-top:8px">Checked ' + esc(fmtDate(new Date(c.ts).toISOString())) + (c.live ? ' with live web search' : ' without web search (answer may be out of date)') + '</div>' + ((c.sources || []).length ? '<div style="margin-top:4px">' + c.sources.slice(0, 8).map(function (s) { return '<span class="chip">' + esc(s.title || s.uri) + '</span>'; }).join('') + '</div>' : '');
+  }
+  async function geminiSearch(prompt) {
+    var s = settings(); if (!s.key) throw new Error('Add your free Gemini API key in Settings (⚙ top right) first.');
+    var body = { contents: [{ parts: [{ text: prompt }] }], tools: [{ google_search: {} }], generationConfig: { temperature: 0.2, maxOutputTokens: 1800 } }, live = true;
+    var hdr = { 'Content-Type': 'application/json', 'x-goog-api-key': s.key }, url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent';
+    var r = await fetch(url, { method: 'POST', headers: hdr, body: JSON.stringify(body) });
+    if (!r.ok && r.status === 400) { delete body.tools; live = false; r = await fetch(url, { method: 'POST', headers: hdr, body: JSON.stringify(body) }); }
+    var j = await r.json();
+    if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'Your Gemini key was not accepted. Check it in Settings.' : r.status === 429 ? 'Gemini free limit reached. Try again in a minute.' : ((j.error && j.error.message) || 'AI error ' + r.status));
+    var cand = (j.candidates || [{}])[0], t = ((cand.content || { parts: [] }).parts || []).map(function (x) { return x.text || ''; }).join('').trim();
+    if (!t) throw new Error('The AI returned no answer. Try again.');
+    var src = ((cand.groundingMetadata || {}).groundingChunks || []).map(function (c) { return c.web; }).filter(Boolean).map(function (w) { return { title: w.title, uri: w.uri }; });
+    return { text: t, sources: src, live: live && src.length > 0 };
+  }
+  function wirePromo() {
+    var b = $('#bPromo'); if (!b) return;
+    b.onclick = async function () {
+      var out = $('#promoOut'), p = cur.p, name = p.product_name_en || p.product_name || '', brand = String(p.brands || '').split(',')[0].trim();
+      var alts = simList.slice(0, 5).map(function (r) { return r.brand + ' ' + r.name; });
+      b.disabled = true; out.className = 'ai muted'; out.textContent = 'Searching the web for current offers…';
+      var prompt = 'You are a UAE grocery promotions researcher. Today is ' + fmtDate(new Date().toISOString()) + '. Use Google Search to find promotions and offers that are CURRENT (valid today) in the UAE for: (1) the scanned product: ' + brand + ' ' + name + ' ' + (p.quantity || '') + '; (2) these alternative brands: ' + (alts.length ? alts.join('; ') : 'other brands of the same product type') + '. Check retailers such as Carrefour UAE, Lulu, Spinneys, Choithrams, Union Coop, Noon, Talabat Mart, Amazon.ae and the brand websites. For EACH brand give: **Promotion** (yes or no), **Mechanic** (for example 20% off, Buy 1 Get 1, 2 for AED X, multi-buy, bundle, loyalty price), **Price** (promo versus regular if found), **Retailer or branch**, **Valid until**. If you cannot find a current promotion write "No current promotion found". NEVER invent offers, prices or dates. Under 280 words. Finish with the line: Verify at the shelf.';
+      try { var res = await geminiSearch(prompt); var all = store('fs_promo') || {}; res.ts = Date.now(); all[cur.code] = res; store('fs_promo', all); out.className = 'ai'; out.innerHTML = promoHtml(res); b.textContent = '🏷 Check again'; }
+      catch (e) { out.className = 'ai'; out.innerHTML = '⚠ ' + esc(e.message || 'No connection'); }
+      b.disabled = false;
+    };
+  }
+
+  /* ---------- database ---------- */
+  var MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  function fmtDate(iso) { var d = new Date(iso); return isNaN(d) ? '' : d.getDate() + ' ' + MON[d.getMonth()] + ' ' + d.getFullYear(); }
+  function num(v) { return v == null || v === '' || isNaN(+v) ? null : Math.round(+v * 100) / 100; }
+  function dbLoad() {
+    var db = store('fs_db');
+    if (!db || Array.isArray(db)) {
+      db = {};
+      (store('fs_hist') || []).forEach(function (x) { db[x.code] = { code: x.code, name: x.name, brand: (x.brand || '').split(',')[0].trim(), qty: '', size: null, unit: '', cat: '', ns: '', nova: null, org: !!x.org, sugar: null, salt: null, sat: null, kcal: null, red: 0, amber: 0, img: x.img || '', savedAt: new Date(x.ts || Date.now()).toISOString(), updatedAt: new Date(x.ts || Date.now()).toISOString(), scans: 1, via: 'scan' }; });
+    }
+    return db;
+  }
+  function recOf(p) {
+    var n = p.nutriments || {}, f = window.Flags.analyse(p, settings()), tags = p.categories_tags || [];
+    return { code: p.code, name: p.product_name_en || p.product_name || 'Unnamed', brand: String(p.brands || '').split(',')[0].trim(), qty: p.quantity || '', size: num(p.product_quantity), unit: p.product_quantity_unit || '', cat: tags.length ? clean(tags[tags.length - 1]) : '', ns: String(p.nutriscore_grade || '').toUpperCase().replace(/[^A-E]/g, ''), nova: p.nova_group || null, org: L.isOrganic(p.labels_tags, p.labels), sugar: num(n.sugars_100g), salt: num(n.salt_100g), sat: num(n['saturated-fat_100g']), kcal: num(n['energy-kcal_100g']), red: f.counts.red, amber: f.counts.amber, img: p.image_front_small_url || p.image_front_url || '' };
+  }
+  function dbSave(p, via) {
+    if (!p || !p.code) return;
+    try {
+      var db = dbLoad(), r = recOf(p), now = new Date().toISOString(), old = db[r.code];
+      r.savedAt = old ? old.savedAt : now; r.updatedAt = now; r.scans = (old ? old.scans || 0 : 0) + (via === 'scan' ? 1 : 0);
+      r.via = (old && old.via === 'scan') ? 'scan' : via; db[r.code] = r;
+      var keys = Object.keys(db);
+      if (keys.length > 1500) { keys.filter(function (k) { return db[k].via !== 'scan'; }).sort(function (x, y) { return db[x].updatedAt < db[y].updatedAt ? -1 : 1; }).slice(0, keys.length - 1500).forEach(function (k) { delete db[k]; }); }
+      store('fs_db', db);
+    } catch (e) {}
+  }
+  function minMine(code) { var m = null; ((store('fs_prices') || {})[code] || []).forEach(function (x) { if (!m || x.price < m.price) m = x; }); return m; }
+
+  async function gemini(prompt) {
+    var s = settings(); if (!s.key) throw new Error('Add your free Gemini API key in Settings (⚙ top right) first.');
+    var body = { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3, maxOutputTokens: 1400 } };
+    var hdr = { 'Content-Type': 'application/json', 'x-goog-api-key': s.key }, url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent';
+    var r = await fetch(url, { method: 'POST', headers: hdr, body: JSON.stringify(body) }), j = await r.json();
+    if (!r.ok) throw new Error(r.status === 400 || r.status === 403 ? 'Your Gemini key was not accepted. Check it in Settings.' : r.status === 429 ? 'Gemini free limit reached. Try again in a minute.' : ((j.error && j.error.message) || 'AI error ' + r.status));
+    var t = ((j.candidates || [{}])[0].content || { parts: [] }).parts.map(function (x) { return x.text || ''; }).join('').trim();
+    if (!t) throw new Error('The AI returned no answer. Try again.');
+    return t;
+  }
+
+  /* ---------- similar products ---------- */
+  var SFIELDS = 'code,product_name,product_name_en,brands,quantity,product_quantity,product_quantity_unit,nutriscore_grade,nova_group,labels_tags,labels,ingredients_text,ingredients_text_en,additives_tags,allergens_tags,traces_tags,nutriments,image_front_small_url,categories_tags,ingredients_analysis_tags';
+  var simList = [];
+  function similarShell() { return '<div class="card" id="simCard"><h3>Same product, other brands</h3><div class="spin" style="padding:14px">Finding similar products…</div></div>'; }
+  var RANK = { A: 1, B: 2, C: 3, D: 4, E: 5 };
+  function brandKey(b) { return String(b || '').split(',')[0].trim().toLowerCase(); }
+
+  async function fetchSimilar(p) {
+    var tags = p.categories_tags || []; if (!tags.length) return { items: [], noCat: true };
+    var cat = tags[tags.length - 1], mine = brandKey(p.brands), sz = num(p.product_quantity), out = [], seenB = {}, failed = true;
+    var variants = ['&countries_tags=en:united-arab-emirates', ''];
+    for (var v = 0; v < variants.length && out.length < 6; v++) {
+      try {
+        var r = await fetch('https://world.openfoodfacts.org/api/v2/search?categories_tags=' + encodeURIComponent(cat) + variants[v] + '&fields=' + SFIELDS + '&page_size=60&sort_by=unique_scans_n');
+        if (!r.ok) continue; failed = false;
+        var j = await r.json();
+        (j.products || []).forEach(function (x) {
+          var nm = x.product_name_en || x.product_name, b = brandKey(x.brands);
+          if (!x.code || x.code === cur.code || !nm || !b || b === mine) return;
+          var xs = num(x.product_quantity);
+          if (sz && xs && (xs < sz * 0.8 || xs > sz * 1.2)) return;
+          if (sz && !xs) return;
+          if (seenB[b]) return; seenB[b] = 1;
+          if (out.some(function (o) { return o.code === x.code; })) return;
+          out.push(x);
+        });
+      } catch (e) {}
+    }
+    return { items: out.slice(0, 10), failed: failed && !out.length, sizeKnown: !!sz, cat: clean(cat) };
+  }
+
+  async function loadSimilar() {
+    var box = $('#simCard'); if (!box || !cur || !cur.p) return;
+    var res = await fetchSimilar(cur.p);
+    if (!$('#simCard')) return;
+    var me = recOf(Object.assign({ code: cur.code }, cur.p));
+    simList = res.items.map(function (x) { dbSave(x, 'similar'); var r = recOf(x); r.better = (RANK[r.ns] || 3) < (RANK[me.ns] || 3) || ((RANK[r.ns] || 3) === (RANK[me.ns] || 3) && r.red < me.red); return r; });
+    simList.sort(function (a, b) { return (RANK[a.ns] || 3) - (RANK[b.ns] || 3) || a.red - b.red || (a.sugar == null ? 99 : a.sugar) - (b.sugar == null ? 99 : b.sugar); });
+    var h = '<h3>Same product, other brands</h3>';
+    if (res.noCat) h += '<div class="muted">This product has no category in the database, so similar products cannot be found.</div>';
+    else if (res.failed) h += '<div class="muted">Could not load similar products. Check your internet.</div>';
+    else if (!simList.length) h += '<div class="muted">No other brands found' + (res.sizeKnown ? ' in a similar pack size' : '') + '.</div>';
+    else {
+      h += '<div class="note" style="margin:0 0 6px">' + esc(res.cat) + (res.sizeKnown ? ' · similar pack size (±20%)' : ' · pack size unknown') + ' · saved to your database ' + esc(fmtDate(new Date().toISOString())) + '</div>';
+      simList.forEach(function (r, i) {
+        var lo = minMine(r.code);
+        h += '<div class="hrow" data-sim="' + i + '">' + (r.img ? '<img src="' + esc(r.img) + '" alt="">' : '<img alt="">') + '<div class="m"><b>' + esc(r.name) + '</b><span class="muted">' + esc(r.brand) + (r.qty ? ' · ' + esc(r.qty) : '') + '</span><div>' +
+          (r.ns ? '<span class="score s' + r.ns + '" style="width:24px;height:24px;font-size:13px;margin-right:4px">' + r.ns + '</span>' : '') + (r.better ? '<span class="badge good">Better</span>' : '') + (r.org ? '<span class="badge good">Organic</span>' : '') + (r.red ? '<span class="badge bad">' + r.red + ' red</span>' : '') + (r.sugar != null ? '<span class="chip">sugar ' + r.sugar + ' g</span>' : '') + (lo ? '<span class="chip">' + esc(lo.cur) + ' ' + lo.price + '</span>' : '') + (activePromoOf(r.code) ? '<span class="badge warn">🏷 Promo</span>' : '') + '</div></div></div>';
+      });
+      h += '<div class="row"><button class="btn full" id="bSimAI">✨ AI insight: compare brands</button></div><div class="ai" id="simOut"></div>';
+    }
+    box.innerHTML = h;
+    Array.prototype.forEach.call(box.querySelectorAll('[data-sim]'), function (el) { el.onclick = function () { openProduct(simList[+el.getAttribute('data-sim')].code); }; });
+    var b = $('#bSimAI'); if (b) b.onclick = simInsight;
+  }
+  function compact(r) { var m = minMine(r.code); return { name: r.name, brand: r.brand, size: r.qty, nutriscore: r.ns, nova: r.nova, organic: r.org, sugar_g_100g: r.sugar, salt_g_100g: r.salt, sat_fat_g_100g: r.sat, kcal_100g: r.kcal, red_flags: r.red, caution_flags: r.amber, my_lowest_price: m ? m.cur + ' ' + m.price : null, active_promo: (activePromoOf(r.code) || {}).promo ? activePromoOf(r.code).promo.mech : null, saved: fmtDate(r.updatedAt || r.savedAt || '') }; }
+  async function simInsight() {
+    var out = $('#simOut'), btn = $('#bSimAI'), me = recOf(Object.assign({ code: cur.code }, cur.p));
+    btn.disabled = true; out.className = 'ai muted'; out.textContent = 'Comparing brands…';
+    var prompt = 'You are a food and shopping adviser in the UAE. Compare the scanned product with the alternatives below using ONLY this data. In plain English, under 200 words: **Best for health** (name and why), **Best for value** (only if prices are given, otherwise say no price data), **How the scanned product ranks**, **Who should choose what**, and **Caveat** (database data may be incomplete). Not medical advice.\\n\\nSCANNED: ' + JSON.stringify(compact(me)) + '\\nALTERNATIVES: ' + JSON.stringify(simList.slice(0, 8).map(compact));
+    try { var t = await gemini(prompt); out.className = 'ai'; out.innerHTML = md(t); } catch (e) { out.className = 'ai'; out.innerHTML = '⚠ ' + esc(e.message || 'No connection'); }
+    btn.disabled = false;
+  }
+
+  /* ---------- saved database view ---------- */
+  var dbFilter = { q: '', cat: '', sort: 'new' };
+  var COLS = [['name', 'Product'], ['brand', 'Brand'], ['qty', 'Size'], ['cat', 'Category'], ['ns', 'Nutri'], ['nova', 'NOVA'], ['org', 'Organic'], ['sugar', 'Sugar g'], ['salt', 'Salt g'], ['sat', 'Sat fat g'], ['kcal', 'kcal'], ['red', 'Red'], ['amber', 'Caution'], ['price', 'My price'], ['updatedAt', 'Date'], ['via', 'Source']];
+  var dbView = { view: 'table', sk: 'updatedAt', dir: -1, org: false, ns: '', brand: '' };
+  function cellVal(x, k) {
+    if (k === 'price') { var m = minMine(x.code); return m ? m.price : null; }
+    if (k === 'org') return x.org ? 1 : 0;
+    return x[k];
+  }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function isoDay(iso) { var d = new Date(iso); return isNaN(d) ? '' : d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+  function exportRows(rows) {
+    return rows.map(function (x) {
+      var m = minMine(x.code);
+      return { 'Barcode': x.code, 'Product': x.name, 'Brand': x.brand, 'Size': x.qty, 'Category': x.cat, 'Nutri-Score': x.ns, 'NOVA': x.nova == null ? '' : x.nova, 'Organic': x.org ? 'Yes' : 'No', 'Sugar g/100g': x.sugar == null ? '' : x.sugar, 'Salt g/100g': x.salt == null ? '' : x.salt, 'Sat fat g/100g': x.sat == null ? '' : x.sat, 'kcal/100g': x.kcal == null ? '' : x.kcal, 'Red flags': x.red, 'Cautions': x.amber, 'My lowest price': m ? m.price : '', 'Currency': m ? m.cur : '', 'First saved': isoDay(x.savedAt), 'Last updated': isoDay(x.updatedAt), 'Times scanned': x.scans || 0, 'Source': x.via === 'scan' ? 'Scanned' : 'Alternative' };
     });
-    if (h.length) html += '<div class="row"><button class="btn ghost full" id="bClear">Clear history</button></div>';
-    html += '<div class="note" style="text-align:center;margin-top:14px">Food Scanner v' + esc(VERSION) + '</div>';
-    $('#vHist').innerHTML = html;
-    Array.prototype.forEach.call(document.querySelectorAll('.hrow'), function (el) { el.onclick = function () { openProduct(h[+el.getAttribute('data-i')].code); }; });
-    var c = $('#bClear'); if (c) c.onclick = function () { store('fs_hist', []); showHistory(); };
+  }
+  function toB64(u8) { var s = '', i; for (i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s); }
+  function saveOut(name, mime, b64) {
+    try {
+      if (window.Android && Android.saveFile) { var r = String(Android.saveFile(name, mime, b64)); if (r.indexOf('ERROR') === 0) { toast('Could not save file'); return; } toast('Saved to Downloads: ' + name); return; }
+      var bin = atob(b64), u8 = new Uint8Array(bin.length), i; for (i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([u8], { type: mime })); a.download = name; document.body.appendChild(a); a.click(); a.remove(); toast('Saved: ' + name);
+    } catch (e) { toast('Could not save file'); }
+  }
+  function stamp() { return isoDay(new Date().toISOString()); }
+  function exportCsv(rows) {
+    var data = exportRows(rows), cols = Object.keys(data[0] || { Barcode: 1 });
+    var csv = '\ufeff' + cols.join(',') + '\r\n' + data.map(function (r) { return cols.map(function (c) { return '"' + String(r[c]).replace(/"/g, '""') + '"'; }).join(','); }).join('\r\n');
+    saveOut('Food Scanner database v' + VERSION + ' ' + stamp() + '.csv', 'text/csv', toB64(new TextEncoder().encode(csv)));
+  }
+  function exportXlsx(rows) {
+    if (!window.XLSX) { toast('Excel library missing'); return; }
+    var wb = XLSX.utils.book_new(), data = exportRows(rows), ws = XLSX.utils.json_to_sheet(data.length ? data : [{ Barcode: '' }]);
+    ws['!cols'] = [14, 34, 18, 10, 24, 11, 6, 8, 12, 11, 13, 10, 9, 9, 14, 9, 12, 12, 9, 11].map(function (w) { return { wch: w }; });
+    if (data.length) ws['!autofilter'] = { ref: 'A1:' + String.fromCharCode(64 + Object.keys(data[0]).length) + (data.length + 1) };
+    XLSX.utils.book_append_sheet(wb, ws, 'Products');
+    var pr = [], allp = store('fs_prices') || {}, db = dbLoad();
+    Object.keys(allp).forEach(function (code) { (allp[code] || []).forEach(function (x) { pr.push({ 'Barcode': code, 'Product': db[code] ? db[code].name : '', 'Brand': db[code] ? db[code].brand : '', 'Store': x.store, 'Branch / area': x.branch || '', 'Price': x.price, 'Currency': x.cur, 'Date': isoDay(x.ts), 'On promotion': x.promo ? 'Yes' : 'No', 'Promo mechanic': x.promo ? x.promo.mech : '', 'Regular price': x.promo && x.promo.regular ? x.promo.regular : '', 'Promo ends': x.promo && x.promo.until ? x.promo.until : '', 'Latitude': x.lat == null ? '' : x.lat, 'Longitude': x.lon == null ? '' : x.lon }); }); });
+    var ws2 = XLSX.utils.json_to_sheet(pr.length ? pr : [{ Barcode: '', Product: '', Store: '', Price: '' }]);
+    ws2['!cols'] = [14, 34, 18, 20, 20, 9, 9, 12, 11, 22, 14, 12, 11, 11].map(function (w) { return { wch: w }; });
+    XLSX.utils.book_append_sheet(wb, ws2, 'My prices');
+    var pc = [], allc = store('fs_promo') || {};
+    Object.keys(allc).forEach(function (code) { var c = allc[code]; pc.push({ 'Barcode': code, 'Product': db[code] ? db[code].name : '', 'Brand': db[code] ? db[code].brand : '', 'Checked': isoDay(new Date(c.ts).toISOString()), 'Live web search': c.live ? 'Yes' : 'No', 'AI summary': String(c.text).replace(/\*\*/g, ''), 'Sources': (c.sources || []).map(function (s) { return s.title || s.uri; }).join('; ') }); });
+    var ws3 = XLSX.utils.json_to_sheet(pc.length ? pc : [{ Barcode: '', Product: '', Checked: '', 'AI summary': '' }]);
+    ws3['!cols'] = [14, 30, 16, 12, 14, 90, 40].map(function (w) { return { wch: w }; });
+    XLSX.utils.book_append_sheet(wb, ws3, 'Promo checks');
+    saveOut('Food Scanner database v' + VERSION + ' ' + stamp() + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', XLSX.write(wb, { bookType: 'xlsx', type: 'base64' }));
+  }
+
+  function showDb() {
+    stopCam(); show('history');
+    var db = dbLoad(), all = Object.keys(db).map(function (k) { return db[k]; });
+    var cats = {}, brands = {}; all.forEach(function (x) { if (x.cat) cats[x.cat] = (cats[x.cat] || 0) + 1; if (x.brand) brands[x.brand] = 1; });
+    var sel = 'style="padding:10px;border-radius:10px;background:#0b1a12;color:#fff;border:1px solid #2a6b47;min-width:0;flex:1"';
+    var h = '<div class="card"><h3>Saved products</h3><div id="dStats" class="note" style="margin:0 0 8px"></div>' +
+      '<input id="dq" placeholder="Search name, brand or category" value="' + esc(dbFilter.q) + '" style="width:100%">' +
+      '<div class="row"><select id="dcat" ' + sel + '><option value="">All categories</option>' + Object.keys(cats).sort().map(function (c) { return '<option value="' + esc(c) + '"' + (dbFilter.cat === c ? ' selected' : '') + '>' + esc(c) + ' (' + cats[c] + ')</option>'; }).join('') + '</select>' +
+      '<select id="dbrand" ' + sel + '><option value="">All brands</option>' + Object.keys(brands).sort().map(function (c) { return '<option value="' + esc(c) + '"' + (dbView.brand === c ? ' selected' : '') + '>' + esc(c) + '</option>'; }).join('') + '</select></div>' +
+      '<div class="row"><select id="dns" ' + sel + '><option value="">Any Nutri-Score</option>' + ['A', 'B', 'C', 'D', 'E'].map(function (g) { return '<option' + (dbView.ns === g ? ' selected' : '') + '>' + g + '</option>'; }).join('') + '</select>' +
+      '<label class="sw" style="border:0;flex:1;padding:0 4px"><span>Organic only</span><input type="checkbox" id="dorg"' + (dbView.org ? ' checked' : '') + '></label></div>' +
+      '<div class="row"><button class="btn' + (dbView.view === 'table' ? '' : ' ghost') + '" id="vTable" style="flex:1">Table</button><button class="btn' + (dbView.view === 'cards' ? '' : ' ghost') + '" id="vCards" style="flex:1">Cards</button></div></div>' +
+      '<div id="dlist"></div>' +
+      '<div class="card"><h3>Export</h3><div class="note" style="margin:0 0 8px">Exports what you see (current filters). The Excel file also has a "My prices" sheet. Files go to your Downloads folder.</div><div class="row"><button class="btn" id="dXlsx" style="flex:1">Excel (.xlsx)</button><button class="btn" id="dCsv" style="flex:1">CSV</button></div></div>' +
+      '<div class="card"><h3>Ask AI about your saved products</h3><div class="ai muted" id="dOut">Ask anything, e.g. "Which saved milk has the least sugar?" or "What did I save this week?"</div><div class="row"><input id="dAsk" placeholder="Your question"><button class="btn" id="dGo">Ask</button></div></div>' +
+      '<div class="row"><button class="btn ghost full" id="dClear">Clear all saved products</button></div>' +
+      '<div class="note" style="text-align:center;margin-top:10px">Food Scanner v' + esc(VERSION) + '</div>';
+    $('#vHist').innerHTML = h;
+    var shown = [];
+    function filtered() {
+      var q = dbFilter.q.toLowerCase();
+      var rows = all.filter(function (x) { return (!q || (x.name + ' ' + x.brand + ' ' + x.cat).toLowerCase().indexOf(q) >= 0) && (!dbFilter.cat || x.cat === dbFilter.cat) && (!dbView.brand || x.brand === dbView.brand) && (!dbView.ns || x.ns === dbView.ns) && (!dbView.org || x.org); });
+      var k = dbView.sk, d = dbView.dir;
+      rows.sort(function (a, b) {
+        var va = cellVal(a, k), vb = cellVal(b, k), na = va == null || va === '', nb = vb == null || vb === '';
+        if (na && nb) return 0; if (na) return 1; if (nb) return -1;
+        if (k === 'ns') return ((RANK[va] || 9) - (RANK[vb] || 9)) * d;
+        if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * d;
+        return String(va).localeCompare(String(vb)) * d;
+      });
+      return rows;
+    }
+    function list() {
+      var rows = shown = filtered(), o = '';
+      var sug = rows.filter(function (x) { return x.sugar != null; }), avg = sug.length ? Math.round(sug.reduce(function (s, x) { return s + x.sugar; }, 0) / sug.length * 10) / 10 : null;
+      $('#dStats').textContent = rows.length + ' of ' + all.length + ' products' + (avg != null ? ' · average sugar ' + avg + ' g/100 g' : '') + ' · ' + rows.filter(function (x) { return x.org; }).length + ' organic';
+      if (!rows.length) o = '<div class="card muted">Nothing to show. Scan a product or change the filters.</div>';
+      else if (dbView.view === 'table') {
+        o = '<div class="tw"><table class="dt"><thead><tr>' + COLS.map(function (c) { return '<th data-k="' + c[0] + '">' + esc(c[1]) + (dbView.sk === c[0] ? (dbView.dir > 0 ? ' ▲' : ' ▼') : '') + '</th>'; }).join('') + '</tr></thead><tbody>' +
+          rows.slice(0, 300).map(function (x) {
+            var m = minMine(x.code);
+            return '<tr data-c="' + esc(x.code) + '">' + COLS.map(function (c) {
+              var k = c[0], v;
+              if (k === 'ns') v = x.ns ? '<span class="score s' + x.ns + '" style="width:22px;height:22px;font-size:12px;margin:0">' + x.ns + '</span>' : '';
+              else if (k === 'org') v = x.org ? '✔' : '';
+              else if (k === 'price') v = m ? esc(m.cur + ' ' + m.price) : '';
+              else if (k === 'updatedAt') v = esc(fmtDate(x.updatedAt));
+              else if (k === 'via') v = x.via === 'scan' ? 'Scanned' : 'Alternative';
+              else if (k === 'red') v = x.red ? '<b style="color:#ff7a70">' + x.red + '</b>' : '0';
+              else v = esc(x[k] == null ? '' : x[k]);
+              return '<td' + (k === 'name' ? ' class="fc"' : '') + '>' + v + '</td>';
+            }).join('') + '</tr>';
+          }).join('') + '</tbody></table></div><div class="note">Tap a column title to sort. Tap a row to open the product.' + (rows.length > 300 ? ' Showing the first 300; export to get all.' : '') + '</div>';
+      } else {
+        rows.slice(0, 150).forEach(function (x) {
+          var e = (store('fs_expiry') || {})[x.code], tag = '';
+          if (e) { var st = L.expiryStatus(L.daysUntil(e.iso)); tag = '<span class="badge ' + st.cls + '">' + esc(st.text) + '</span>'; }
+          o += '<div class="hrow" data-c="' + esc(x.code) + '">' + (x.img ? '<img src="' + esc(x.img) + '" alt="">' : '<img alt="">') + '<div class="m"><b>' + esc(x.name) + '</b><span class="muted">' + esc(x.brand) + (x.qty ? ' · ' + esc(x.qty) : '') + (x.cat ? ' · ' + esc(x.cat) : '') + '</span><div>' + (x.ns ? '<span class="score s' + x.ns + '" style="width:22px;height:22px;font-size:12px;margin-right:4px">' + x.ns + '</span>' : '') + (x.org ? '<span class="badge good">Organic</span>' : '') + tag + '<span class="chip">' + (x.via === 'scan' ? 'scanned' : 'alternative') + ' · ' + esc(fmtDate(x.savedAt)) + '</span></div></div></div>';
+        });
+      }
+      $('#dlist').innerHTML = o;
+      Array.prototype.forEach.call(document.querySelectorAll('#dlist [data-c]'), function (el) { el.onclick = function () { openProduct(el.getAttribute('data-c')); }; });
+      Array.prototype.forEach.call(document.querySelectorAll('#dlist th'), function (el) { el.onclick = function (ev) { ev.stopPropagation(); var k = el.getAttribute('data-k'); if (dbView.sk === k) dbView.dir = -dbView.dir; else { dbView.sk = k; dbView.dir = (k === 'updatedAt') ? -1 : 1; } list(); }; });
+    }
+    list();
+    $('#dq').oninput = function () { dbFilter.q = this.value; list(); };
+    $('#dcat').onchange = function () { dbFilter.cat = this.value; list(); };
+    $('#dbrand').onchange = function () { dbView.brand = this.value; list(); };
+    $('#dns').onchange = function () { dbView.ns = this.value; list(); };
+    $('#dorg').onchange = function () { dbView.org = this.checked; list(); };
+    $('#vTable').onclick = function () { dbView.view = 'table'; showDb(); };
+    $('#vCards').onclick = function () { dbView.view = 'cards'; showDb(); };
+    $('#dXlsx').onclick = function () { exportXlsx(shown); };
+    $('#dCsv').onclick = function () { exportCsv(shown); };
+    $('#dGo').onclick = async function () {
+      var qn = $('#dAsk').value.trim(); if (!qn) { toast('Type a question'); return; }
+      var out = $('#dOut'), btn = this; btn.disabled = true; out.className = 'ai muted'; out.textContent = 'Thinking…';
+      var recent = all.slice().sort(function (a, b) { return a.updatedAt < b.updatedAt ? 1 : -1; }).slice(0, 80).map(compact);
+      var prompt = 'You are a food, health and shopping adviser in the UAE. Today is ' + fmtDate(new Date().toISOString()) + '. Answer the question using ONLY the saved-products database below (each entry has the date it was saved). Name the products and dates you rely on. If the data cannot answer, say so. Plain English, under 220 words, not medical advice.\\n\\nQUESTION: ' + qn + '\\n\\nDATABASE (' + all.length + ' products, showing ' + recent.length + ' newest): ' + JSON.stringify(recent);
+      try { var t = await gemini(prompt); out.className = 'ai'; out.innerHTML = md(t); } catch (e) { out.className = 'ai'; out.innerHTML = '⚠ ' + esc(e.message || 'No connection'); }
+      btn.disabled = false;
+    };
+    $('#dClear').onclick = function () { if (confirm('Delete all saved products?')) { store('fs_db', {}); store('fs_hist', []); showDb(); } };
   }
 
   /* ---------- expiry OCR ---------- */

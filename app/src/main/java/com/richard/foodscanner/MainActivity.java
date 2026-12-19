@@ -6,6 +6,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.view.WindowManager;
+import android.webkit.GeolocationPermissions;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -18,6 +19,8 @@ import androidx.webkit.WebViewAssetLoader;
 public class MainActivity extends Activity {
     private WebView web;
     private PermissionRequest pending;
+    private GeolocationPermissions.Callback geoCb;
+    private String geoOrigin;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -32,6 +35,7 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
+        s.setGeolocationEnabled(true);
         final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this)).build();
         web.setWebViewClient(new WebViewClient() {
@@ -41,6 +45,15 @@ public class MainActivity extends Activity {
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onGeolocationPermissionsShowPrompt(final String origin, final GeolocationPermissions.Callback cb) {
+                if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                    cb.invoke(origin, true, false);
+                } else {
+                    geoCb = cb; geoOrigin = origin;
+                    requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}, 2);
+                }
+            }
             @Override
             public void onPermissionRequest(final PermissionRequest req) {
                 runOnUiThread(new Runnable() { public void run() {
@@ -62,7 +75,29 @@ public class MainActivity extends Activity {
             @android.webkit.JavascriptInterface
             public String version() {
                 try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
-                catch (Exception e) { return "1.0.0"; }
+                catch (Exception e) { return "1.1.0"; }
+            }
+            @android.webkit.JavascriptInterface
+            public String saveFile(String name, String mime, String b64) {
+                try {
+                    byte[] data = android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
+                    if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        android.content.ContentValues v = new android.content.ContentValues();
+                        v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+                        v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
+                        v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+                        android.net.Uri u = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                        java.io.OutputStream o = getContentResolver().openOutputStream(u);
+                        o.write(data); o.close();
+                        return "Downloads/" + name;
+                    } else {
+                        java.io.File d = getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS);
+                        java.io.File f = new java.io.File(d, name);
+                        java.io.FileOutputStream o = new java.io.FileOutputStream(f);
+                        o.write(data); o.close();
+                        return f.getAbsolutePath();
+                    }
+                } catch (Exception e) { return "ERROR: " + e.getMessage(); }
             }
         }, "Android");
         web.loadUrl("https://appassets.androidplatform.net/assets/index.html");
@@ -75,6 +110,11 @@ public class MainActivity extends Activity {
             for (int r : res) if (r != PackageManager.PERMISSION_GRANTED) all = false;
             if (all) pending.grant(pending.getResources()); else pending.deny();
             pending = null;
+        } else if (code == 2 && geoCb != null) {
+            boolean ok = false;
+            for (int r : res) if (r == PackageManager.PERMISSION_GRANTED) ok = true;
+            geoCb.invoke(geoOrigin, ok, false);
+            geoCb = null;
         }
     }
 
