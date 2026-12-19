@@ -292,7 +292,7 @@
   async function getWorker() {
     if (ocrWorker) return ocrWorker;
     var base = location.origin + '/assets/lib/tess/';
-    ocrWorker = await Tesseract.createWorker('eng', 1, { workerPath: base + 'worker.min.js', corePath: base, langPath: base, gzip: true, workerBlobURL: false, cacheMethod: 'none' });
+    ocrWorker = await Tesseract.createWorker('eng', 1, { workerPath: base + 'worker.min.js', corePath: base, langPath: base, gzip: false, workerBlobURL: false, cacheMethod: 'none' });
     await ocrWorker.setParameters({ tessedit_pageseg_mode: '11', preserve_interword_spaces: '1' });
     return ocrWorker;
   }
